@@ -81,6 +81,7 @@ class LaunchTests(unittest.TestCase):
             details = call.args[0]
             self.assertEqual(details.source_details.image_id, "image-placeholder-" + spec.shape)
             self.assertEqual(details.source_details.boot_volume_size_in_gbs, spec.gb)
+            self.assertEqual(details.source_details.boot_volume_vpus_per_gb, 120)
             self.assertEqual(details.metadata["ssh_authorized_keys"], p.key(spec))
         text = self.summary.read_text()
         self.assertIn("ARM (" + p.ARM + ")", text)

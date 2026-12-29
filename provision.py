@@ -26,6 +26,7 @@ READ_STAGES = {"网络校验", "实例和磁盘清单", "镜像查询", "库存�
 BATCH_SECONDS = 61 * 60  # Leave time to finish the last pass before the 65-minute job limit.
 ARM_OCPUS = 4
 ARM_MEMORY_GB = 24
+BOOT_VPUS_PER_GB = 120  # Ultra High Performance on every new boot volume, potentially billable.
 
 
 class RunLog:
@@ -287,7 +288,7 @@ class Deployment:
             availability_domain=self.ad, compartment_id=self.dest, display_name=spec.name,
             shape=spec.shape, shape_config=cfg, metadata={"ssh_authorized_keys":key(spec)},
             source_details=m.InstanceSourceViaImageDetails(source_type="image", image_id=image,
-                            boot_volume_size_in_gbs=spec.gb, boot_volume_vpus_per_gb=10),
+                            boot_volume_size_in_gbs=spec.gb, boot_volume_vpus_per_gb=BOOT_VPUS_PER_GB),
             create_vnic_details=m.CreateVnicDetails(subnet_id=self.subnet, assign_public_ip=True))
         # An image refresh must not give an ambiguous launch a second identity.
         size = f"{ARM_OCPUS}/{ARM_MEMORY_GB}" if cfg else "micro"
@@ -468,7 +469,8 @@ def run_batch(deployment, mode, passes=BATCH_SIZE):
 if __name__ == "__main__":
     try:
         mode = os.environ.get("MODE", "check")
-        print(f"Target: 1 ARM {ARM_OCPUS} OCPUs / {ARM_MEMORY_GB} GB, 2 AMD Micro, 200 GB total storage.")
+        print(f"Target: 1 ARM {ARM_OCPUS} OCPUs / {ARM_MEMORY_GB} GB, 2 AMD Micro, "
+              f"200 GB total storage, {BOOT_VPUS_PER_GB} VPU/GB per boot volume (potential charges).")
         completed = run_batch(Deployment(), mode, 1 if os.getenv("SINGLE_PASS") == "true" else BATCH_SIZE)
         if completed and mode == "apply":
             with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:

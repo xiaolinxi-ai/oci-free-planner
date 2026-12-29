@@ -4,8 +4,10 @@ A small infrastructure deployment for Singapore West. It checks capacity about o
 
 | Shape | Quantity | Configuration | Boot disk per VM |
 | --- | ---: | --- | ---: |
-| VM.Standard.A1.Flex | 1 | 4 OCPUs, 24 GB memory | 100 GB |
-| VM.Standard.E2.1.Micro | 2 | Fixed micro | 50 GB |
+| VM.Standard.A1.Flex | 1 | 4 OCPUs, 24 GB memory | 100 GB at 120 VPUs/GB |
+| VM.Standard.E2.1.Micro | 2 | Fixed micro | 50 GB at 120 VPUs/GB |
+
+**Potential storage charges.** New boot volumes request Ultra High Performance (120 VPUs/GB). A 200 GB capacity allowance alone does not establish a performance discount. Budget alerts do not stop spending. The workflow leaves existing volumes unchanged.
 
 This plan targets a PAYG tenancy with a verified A1 monthly zero-price tier of 3,000 OCPU-hours and 18,000 GB-hours. A 31-day month consumes 2,976 OCPU-hours and 17,856 GB-hours. The tier is shared across the tenancy. Check your own current subscription, other usage, home region and storage before enabling. Compartment quotas limit resources and cannot guarantee a zero bill.
 
