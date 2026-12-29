@@ -1,6 +1,6 @@
 # OCI free instance plan
 
-A small infrastructure deployment for Singapore West. It checks capacity every ten minutes and disables its workflow once all three Ubuntu 24.04 Minimal VMs are running with their expected boot disks and distinct public IPv4 addresses, and OCI has accepted their notifications.
+A small infrastructure deployment for Singapore West. It checks capacity about once a minute and disables its workflow once all three Ubuntu 24.04 Minimal VMs are running with their expected boot disks and distinct public IPv4 addresses, and OCI has accepted their notifications.
 
 | Shape | Quantity | Configuration | Boot disk per VM |
 | --- | ---: | --- | ---: |
@@ -13,7 +13,7 @@ It refuses unexpected resource usage, waits on in-progress launches and stops an
 
 ## Capacity and launch diagnostics
 
-Each pass resolves the latest compatible Ubuntu Minimal image once per missing shape, prepares each slot's request and retry token, then rechecks the inventory and the 200 GB storage ceiling. A changed plan cancels the batch. The capacity report is the last OCI call before the first launch. The planner sends eligible requests serially, without a fixed pause between slots. It stops trying a shape after a capacity error and ends the pass on throttling. Missing counts permit one attempt per available shape.
+Each pass validates the network, instance inventory and 200 GB storage ceiling. Each batch resolves the latest compatible Ubuntu Minimal image once per missing shape. After a fresh image lookup, it rechecks the inventory before using the prepared requests and retry tokens. A changed plan cancels that pass. The capacity report is the last OCI call before the first launch. The planner sends eligible requests serially, without a fixed pause between slots. It stops trying a shape after a capacity error and ends the batch on throttling. Missing counts permit one attempt per available shape.
 
 The job log and run summary show report time (UTC+8), ARM and AMD shape names, reported counts, and each launch result. The first timing measures time from the SDK returning the report until the call to the launch method. Later timings include time waiting on earlier requests. The second timing measures the duration of the launch call itself. Neither timing indicates the time taken to boot.
 
@@ -21,7 +21,9 @@ Run the offline checks with `python -m unittest -v test_provision` on Python 3.1
 
 ## Timing and recovery
 
-The capacity check runs alongside a ten-minute GitHub environment wait timer. The waiting job uses no runner during the delay and has no OCI credentials. When the delay ends it checks that the workflow is still enabled, then queues one follow-up using the built-in GitHub token. Check the **reconcile** job for the latest result while the workflow is waiting. Queuing and runner startup can add time to the interval. The original cron is a fallback.
+Each production job makes at most ten passes with a target interval of 60 seconds. It uses a monotonic clock, never sends catch-up bursts and stops early once deployment and notifications are complete. Read-only checks still run just once. The workflow checks its enabled state before each pass.
+
+A separate ten-minute environment timer runs alongside the batch. Only the timer job waits without a runner. When its delay ends it checks that the workflow is still enabled, then queues one follow-up batch using the built-in GitHub token. Check the **reconcile** job for individual results while the workflow shows **Waiting**. Slow requests, throttling, queuing and runner startup can change the actual interval between checks. The original cron is a fallback.
 
 The production concurrency group permits one active run and one pending run. Manual **check** is read-only. Use **resume** to restart a stopped timer without immediately submitting a launch, or **apply** to check and start retries now. Disable the workflow to stop new runs. The timer refuses rapid retries if the environment delay is removed.
 

@@ -26,8 +26,9 @@ jobs:
       inputs.mode != 'resume' &&
       (github.event_name == 'workflow_dispatch' || vars.PROVISIONING_ENABLED == 'true')
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 13
     permissions:
+      actions: read
       contents: read
       statuses: write
     outputs:
@@ -42,7 +43,7 @@ jobs:
       - name: Install verified OCI SDK
         run: >-
           python -m pip install --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r requirements.txt
-      - name: Check account limits and capacity
+      - name: Check limits and capacity every minute (up to 10 passes)
         id: plan
         env:
           MODE: ${{ vars.PROVISIONING_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.mode == 'apply') && 'apply' || 'check' }}
@@ -62,7 +63,7 @@ jobs:
           OCI_NOTICE_SUBSCRIPTION: ${{ secrets.OCI_NOTICE_SUBSCRIPTION }}
           NOTICE_REVISION: ${{ vars.NOTICE_REVISION }}
           GH_TOKEN: ${{ github.token }}
-        run: python provision.py
+        run: python -u provision.py
 
   stop:
     name: Disable this schedule
@@ -92,7 +93,7 @@ jobs:
           exit 1
 
   retry:
-    name: Wait 10 minutes and queue the next check
+    name: Queue the next 10-check batch after 10 minutes
     if: >-
       github.repository_id == vars.ALLOWED_REPOSITORY_ID &&
       github.ref == 'refs/heads/main' &&
@@ -128,4 +129,4 @@ jobs:
           gh api --method POST "$api/dispatches" --input - <<'JSON'
           {"ref":"main","inputs":{"mode":"apply"}}
           JSON
-          echo "Queued one capacity check."
+          echo "Queued the next deployment batch."

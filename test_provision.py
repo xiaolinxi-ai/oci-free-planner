@@ -31,6 +31,8 @@ class LaunchTests(unittest.TestCase):
         self.events = []
         self.enterContext(patch.object(p.time, "sleep", side_effect=lambda n: self.events.append(n)))
         self.d = p.Deployment.__new__(p.Deployment)
+        self.d.images = {}
+        self.d.report_not_before = 0.0
         self.d.dest, self.d.ad, self.d.subnet = "test", "example", "subnet-placeholder"
         self.d.validate_network = Mock()
         self.d.inventory = Mock(side_effect=self.inventory)
@@ -122,6 +124,74 @@ class LaunchTests(unittest.TestCase):
             self.d.run(True)
         self.assertEqual(self.d.compute.launch_instance.call_count, 1)
         self.assertIn("OCI 限流", self.summary.read_text())
+
+    def test_batch_real_capacity_path(self):
+        self.rows = [report_row(p.ARM, 0), report_row(p.MICRO, 0)]
+        clock = [0.0]
+        reports = []
+        def advance(seconds):
+            clock[0] += seconds
+        def report(query):
+            reports.append(clock[0])
+            advance(1)
+            return self.capacity(query)
+        self.d.compute.create_compute_capacity_report.side_effect = report
+        self.d.image.side_effect = lambda spec: (advance(2), self.image(spec))[1]
+        with patch.object(p.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(p.time, "sleep", side_effect=advance), \
+             patch.object(p, "workflow_active", return_value=True):
+            self.assertFalse(p.run_batch(self.d, "apply"))
+        self.assertEqual(reports, [4 + i * 60 for i in range(10)])
+        self.assertEqual(self.d.image.call_count, 2)
+        self.assertEqual(self.d.validate_network.call_count, 10)
+        self.assertEqual(self.d.inventory.call_count, 11)
+        self.d.compute.launch_instance.assert_not_called()
+
+
+class MinuteBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.starts = []
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(patch.object(p.time, "monotonic", side_effect=lambda: self.now))
+        self.enterContext(patch.object(p.time, "sleep", side_effect=self.advance))
+        self.active = self.enterContext(patch.object(p, "workflow_active", return_value=True))
+        self.check = self.enterContext(patch.object(p, "reconcile", return_value=False))
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def test_complete_exits_without_waiting(self):
+        self.check.side_effect = [False, False, True]
+        self.assertTrue(p.run_batch(None, "apply"))
+        self.assertEqual(self.now, 120)
+        self.assertEqual(self.check.call_count, 3)
+
+    def test_no_catch_up_bursts(self):
+        def check(*_):
+            self.starts.append(self.now)
+            self.advance(84 if len(self.starts) == 2 else 3)
+            return len(self.starts) == 4
+        self.check.side_effect = check
+        self.assertTrue(p.run_batch(None, "apply"))
+        self.assertEqual(self.starts, [0, 60, 144, 204])
+
+    def test_manual_check_is_single_pass(self):
+        p.run_batch(None, "check")
+        self.check.assert_called_once_with(None, "check")
+        self.active.assert_not_called()
+
+    def test_disabling_stops_batch(self):
+        self.active.side_effect = [True, False]
+        self.assertFalse(p.run_batch(None, "apply"))
+        self.check.assert_called_once()
+
+    def test_rate_limit_aborts_batch(self):
+        self.check.side_effect = oci.exceptions.ServiceError(429, "TooManyRequests", {}, "limited")
+        with self.assertRaises(oci.exceptions.ServiceError):
+            p.run_batch(None, "apply")
+        self.check.assert_called_once()
+        self.assertEqual(self.now, 0)
 
 
 if __name__ == "__main__":

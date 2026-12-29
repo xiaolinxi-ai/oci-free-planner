@@ -1,8 +1,9 @@
-"""One conservative pass over a small, fixed OCI deployment. No local state or SSH client required."""
+"""Bounded retries for a fixed OCI deployment. No local state or SSH client required."""
 import os
 import sys
 import hashlib
 import ipaddress
+import subprocess
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,8 @@ LOCAL_TIME = timezone(timedelta(hours=8))
 ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
+POLL_SECONDS = 60
+BATCH_SIZE = 10
 
 
 class RunLog:
@@ -94,6 +97,8 @@ class Deployment:
         kw = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(6, 22))
         self.mail_options = auth, kw
         self.ready = {}
+        self.images = {}
+        self.report_not_before = 0.0
         self.compute = oci.core.ComputeClient(auth, **kw)
         self.block = oci.core.BlockstorageClient(auth, **kw)
         self.net = oci.core.VirtualNetworkClient(auth, **kw)
@@ -173,8 +178,13 @@ class Deployment:
             instance_shape=sh, instance_shape_config=(
                 m.CapacityReportInstanceShapeConfig(ocpus=2, memory_in_gbs=12) if sh == ARM else None))
             for sh in sorted(wanted)]
-        data = self.compute.create_compute_capacity_report(m.CreateComputeCapacityReportDetails(
-            compartment_id=self.dest, availability_domain=self.ad, shape_availabilities=query)).data
+        request = m.CreateComputeCapacityReportDetails(
+            compartment_id=self.dest, availability_domain=self.ad, shape_availabilities=query)
+        # A warm pass can finish preflight sooner than the previous one. Never
+        # squeeze two reports together to catch up after a slow response.
+        wait_until(self.report_not_before)
+        self.report_not_before = time.monotonic() + POLL_SECONDS
+        data = self.compute.create_compute_capacity_report(request).data
         received_ns = time.monotonic_ns()
         stamp = datetime.now(LOCAL_TIME).isoformat(timespec="milliseconds")
         log.add(f"收到 OCI 库存报告 {stamp}")
@@ -240,6 +250,7 @@ class Deployment:
                     f"收到报告至调用 SDK {delay:.3f} ms · SDK 请求耗时 {elapsed:.1f} ms")
 
     def run(self, create):
+        self.ready = {}
         self.validate_network()
         remaining = self.inventory()
         if remaining is None:
@@ -249,16 +260,17 @@ class Deployment:
 
         # Resolve each platform image once. Prepare independent, idempotent
         # payloads for every missing slot before taking the capacity snapshot.
-        images = {}
+        resolved = False
         prepared = {}
         for spec in remaining:
-            if spec.shape not in images:
-                images[spec.shape] = self.image(spec)
+            if spec.shape not in self.images:
+                self.images[spec.shape] = self.image(spec)
+                resolved = True
                 print(f"镜像已就绪 · {LABEL[spec.shape]} · Ubuntu 24.04 Minimal", flush=True)
-            prepared[spec] = self.prepare(spec, images[spec.shape])
+            prepared[spec] = self.prepare(spec, self.images[spec.shape])
 
         # Recheck the entire plan after image lookup. A change invalidates this batch.
-        if self.inventory() != remaining:
+        if resolved and self.inventory() != remaining:
             print("Inventory changed during preparation. Deferring launches.")
             return False
         log = RunLog()
@@ -305,10 +317,43 @@ def reconcile(deployment, mode):
     return complete and sent and len(deployment.ready) == len(PLAN)
 
 
+def wait_until(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining)
+
+
+def workflow_active():
+    # Re-read the workflow state so disabling it stops the in-flight batch too.
+    response = subprocess.run(
+        ["gh", "api", f"repos/{secret('GITHUB_REPOSITORY')}/actions/workflows/provision.yml",
+         "--jq", ".state"], check=True, text=True, capture_output=True, timeout=15,
+        env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"],
+             "GH_TOKEN": secret("GH_TOKEN"), "GH_PROMPT_DISABLED": "1"})
+    return response.stdout.strip() == "active"
+
+
+def run_batch(deployment, mode):
+    if mode != "apply":
+        return reconcile(deployment, mode)
+    deadline = time.monotonic()
+    for number in range(1, BATCH_SIZE + 1):
+        wait_until(deadline)
+        deadline = time.monotonic() + POLL_SECONDS
+        if not workflow_active():
+            print("Workflow disabled. Ending this batch.")
+            return False
+        print(f"第 {number}/{BATCH_SIZE} 轮 · {datetime.now(LOCAL_TIME).isoformat(timespec='seconds')}",
+              flush=True)
+        if reconcile(deployment, mode):
+            return True
+    return False
+
+
 if __name__ == "__main__":
     try:
         mode = os.environ.get("MODE", "check")
-        completed = reconcile(Deployment(), mode)
+        completed = run_batch(Deployment(), mode)
         if completed and mode == "apply":
             with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
                 out.write("complete=true\n")
@@ -317,7 +362,7 @@ if __name__ == "__main__":
         sys.exit(1)
     except oci.exceptions.ServiceError as ex:
         if ex.status == 429:
-            print("OCI rate limit. No more requests in this run.")
+            print("OCI rate limit. Ending this batch without further retries.")
             sys.exit(0)
         print("OCI error", ex.status, ex.code, getattr(ex, "operation_name", ""))
         sys.exit(1)
