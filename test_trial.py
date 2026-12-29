@@ -1,0 +1,114 @@
+"""Isolate the temporary slot from the original inventory and receipts."""
+import io
+import os
+import unittest
+from contextlib import redirect_stdout
+from types import SimpleNamespace as N
+from unittest.mock import Mock, patch
+
+import provision as p
+
+def page(items):
+    return N(data=items, next_page=None)
+
+class TemporarySlot(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(redirect_stdout(io.StringIO()))
+        env={s.key_env:'ssh-ed25519 '+chr(65+i)*68 for i,s in enumerate((*p.PLAN,p.EXTRA))}
+        env.update(OCI_TRIAL_COMPARTMENT='extra', OCI_TRIAL_UNTIL='10000')
+        self.enterContext(patch.dict(os.environ,env))
+        self.now=self.enterContext(patch.object(p.time,'time',return_value=9000))
+        self.enterContext(patch.object(p.time,'sleep'))
+        self.owner=N(root='root',ad='ad',subnet='sn',sl='sl',scopes={'root','main'},children={'main','extra'},
+                     compute=Mock(),net=Mock(),block=Mock(),iam=Mock(),images={p.ARM:'img'},
+                     control_receipts=Mock(),mail_options=({},{}),run=Mock(return_value=False),ready={})
+        self.t=t=p.TrialDeployment(self.owner)
+        self.owner.trial=t
+        t.validate_network=Mock()
+        t.ledger.restore(set())
+        t.iam.list_compartments.return_value=page([N(id=c,lifecycle_state='ACTIVE') for c in t.children])
+        t.compute.list_instances.return_value=page([])
+        t.block.list_volumes.return_value=page([])
+        t.block.list_boot_volumes.return_value=page([])
+        self.capacity=t.compute.create_compute_capacity_report
+        self.submit=t.compute.launch_instance
+        self.capacity.return_value=N(data=N(shape_availabilities=[
+            N(instance_shape=p.ARM,availability_status='AVAILABLE',available_count=2,
+            instance_shape_config=N(ocpus=2,memory_in_gbs=12))]))
+
+    def test_exact_slot_and_ledger(self):
+        t=self.t
+        self.assertFalse(t.run(True))
+        self.submit.assert_called_once()
+        req=self.submit.call_args.args[0]
+        self.assertEqual((req.compartment_id,req.shape,req.shape_config.ocpus,req.shape_config.memory_in_gbs),('extra',p.ARM,2,12))
+        self.assertEqual((req.source_details.boot_volume_size_in_gbs,req.source_details.boot_volume_vpus_per_gb),(50,120))
+        self.assertTrue(req.create_vnic_details.assign_public_ip)
+        self.assertEqual(self.capacity.call_args.args[0].compartment_id,'extra')
+        token=self.submit.call_args.kwargs['opc_retry_token']
+        self.assertEqual(token,t.prepare(p.EXTRA,'newimg')[1])
+        self.assertEqual((p.Deployment.cpu,p.Deployment.ram,sum(s.gb for s in p.PLAN)),(4,24,200))
+        t.ledger.receipts.save.assert_called_once_with(t.ledger.markers[p.EXTRA],'success')
+        self.assertFalse(t.run(True))
+        self.submit.assert_called_once()
+        self.assertFalse(set(t.ledger.markers.values()) & set(p.LaunchLedger('main',Mock()).markers.values()))
+
+    def test_no_creation_on_check(self):
+        self.assertFalse(self.t.run(False))
+        self.submit.assert_not_called()
+
+    def test_exact_deadline(self):
+        self.now.return_value=10000
+        self.assertTrue(self.t.run(True))
+        self.capacity.assert_not_called()
+        self.submit.assert_not_called()
+
+    def test_late_capacity_response(self):
+        def late(*a):
+            self.now.return_value=10001
+            return self.capacity.return_value
+        self.capacity.side_effect=late
+        self.assertFalse(self.t.run(True))
+        self.submit.assert_not_called()
+
+    def test_no_extra_shortage_probe(self):
+        row=self.capacity.return_value.data.shape_availabilities[0]
+        row.availability_status=p.NO_HOST
+        self.assertFalse(self.t.run(True))
+        self.submit.assert_not_called()
+
+    def test_wrong_size_rejected(self):
+        self.capacity.return_value.data.shape_availabilities[0].instance_shape_config.ocpus=4
+        with self.assertRaises(p.Guard):self.t.run(True)
+        self.submit.assert_not_called()
+
+    def test_unexpected_disk(self):
+        self.t.block.list_boot_volumes.return_value=page([N(id='x',size_in_gbs=1,lifecycle_state='AVAILABLE')])
+        with self.assertRaises(p.Guard):self.t.run(True)
+        self.submit.assert_not_called()
+
+    def test_only_primary_continues_after_notification(self):
+        self.t.run=Mock(return_value=True)
+        self.t.ready={'trial':(p.EXTRA.name,'example')}
+        with patch('notify.Mailer') as cls:
+            cls.return_value.send.return_value=True
+            for _ in range(2):self.assertFalse(p.reconcile(self.owner,'apply'))
+            self.assertTrue(self.t.finished)
+            self.t.run.assert_called_once()
+            self.assertEqual(self.owner.run.call_count,2)
+            cls.return_value.send.assert_called_once_with(self.t.ready)
+            self.t.ledger.receipts.save.assert_called_once_with(self.t.done_key,'success')
+
+    def test_primary_complete_waits_for_extra_or_deadline(self):
+        self.owner.ready={i:None for i in range(3)}
+        self.owner.run.return_value=True
+        with patch('notify.Mailer') as cls:
+            cls.return_value.send.return_value=True
+            self.t.run=Mock(return_value=False)
+            self.assertFalse(p.reconcile(self.owner,'apply'))
+            self.t.finished=True
+            self.assertTrue(p.reconcile(self.owner,'apply'))
+
+    def test_compartment_must_be_dedicated(self):
+        with patch.dict(os.environ,OCI_TRIAL_COMPARTMENT='main'):
+            with self.assertRaises(p.Guard):p.TrialDeployment(self.owner)

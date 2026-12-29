@@ -57,6 +57,9 @@ jobs:
           OCI_SECURITY_LIST: ${{ secrets.OCI_SECURITY_LIST }}
           OCI_AD: ${{ secrets.OCI_AD }}
           SSH_ARM: ${{ secrets.SSH_ARM }}
+          OCI_TRIAL_COMPARTMENT: ${{ secrets.OCI_TRIAL_COMPARTMENT }}
+          OCI_TRIAL_UNTIL: ${{ secrets.OCI_TRIAL_UNTIL }}
+          SSH_TRIAL: ${{ secrets.SSH_TRIAL }}
           SSH_AMD1: ${{ secrets.SSH_AMD1 }}
           SSH_AMD2: ${{ secrets.SSH_AMD2 }}
           OCI_NOTICE_TOPIC: ${{ secrets.OCI_NOTICE_TOPIC }}

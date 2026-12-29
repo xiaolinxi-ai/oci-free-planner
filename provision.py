@@ -67,6 +67,7 @@ PLAN = (Spec("sg-arm-01", ARM, 100, "SSH_ARM"),
         Spec("sg-amd-01", MICRO, 50, "SSH_AMD1"),
         Spec("sg-amd-02", MICRO, 50, "SSH_AMD2"))
 BY_NAME = {s.name: s for s in PLAN}
+EXTRA = Spec("sg-arm-trial-01", ARM, 50, "SSH_TRIAL")
 
 class Guard(Exception):
     """Non-sensitive description only."""
@@ -137,11 +138,11 @@ def key(spec):
 
 class LaunchLedger:
     """One durable acceptance marker per planned VM, never per attempt."""
-    def __init__(self, dest, receipts):
+    def __init__(self, dest, receipts, plan=PLAN):
         self.receipts = receipts
         self.markers = {
             s: "launched/" + hashlib.sha256(f"{dest}/{s.name}".encode()).hexdigest()[:32]
-            for s in PLAN
+            for s in plan
         }
         self.known = None
 
@@ -152,7 +153,7 @@ class LaunchLedger:
         if self.known is None:
             # A fresh runner must successfully read the shared history before launching.
             self.restore(self.receipts.delivered())
-        for spec in PLAN:
+        for spec in self.markers:
             if spec not in remaining:
                 self.accept(spec)
         return self.known.isdisjoint(remaining)
@@ -164,6 +165,11 @@ class LaunchLedger:
 
 
 class Deployment:
+    plan = PLAN
+    by_name = BY_NAME
+    cpu, ram, disk_limit = ARM_OCPUS, ARM_MEMORY_GB, 200
+    trial = None
+    stop_at = None
     controls = None
     monitor_sizes = False
     single_size_index = None
@@ -190,6 +196,10 @@ class Deployment:
         self.block = oci.core.BlockstorageClient(auth, **kw)
         self.net = oci.core.VirtualNetworkClient(auth, **kw)
         self.iam = oci.identity.IdentityClient(auth, **kw)
+        self.scopes = {self.root, self.dest}
+        self.children = {self.dest} - {self.root}
+        self.trial = TrialDeployment(self)
+        self.children.add(self.trial.dest)
 
     def validate_network(self):
         subnet = self.net.get_subnet(self.subnet).data
@@ -207,16 +217,16 @@ class Deployment:
         self.ready = {}
         children = rows(self.iam.list_compartments, compartment_id=self.root,
                         compartment_id_in_subtree=True, access_level="ANY")
-        require({c.id for c in children} == {self.dest} - {self.root}, "Compartment layout changed")
+        require({c.id for c in children} == self.children, "Compartment layout changed")
         vms, disks, volumes = {}, {}, {}
-        for comp in sorted({self.root, self.dest}):
+        for comp in sorted(self.scopes):
             for vm in rows(self.compute.list_instances, compartment_id=comp):
                 n = vm.display_name
-                require(n in BY_NAME and n not in vms and comp == self.dest, "Unexpected compute usage")
-                spec = BY_NAME[n]
+                require(n in self.by_name and n not in vms and comp == self.dest, "Unexpected compute usage")
+                spec = self.by_name[n]
                 require(vm.shape == spec.shape and vm.availability_domain == self.ad, "Shape or AD drift")
                 if spec.shape == ARM:
-                    require(vm.shape_config.ocpus == ARM_OCPUS and vm.shape_config.memory_in_gbs == ARM_MEMORY_GB, "A1 size drift")
+                    require(vm.shape_config.ocpus == self.cpu and vm.shape_config.memory_in_gbs == self.ram, "A1 size drift")
                 require(vm.lifecycle_state in ("RUNNING", "PROVISIONING", "STARTING"), "Check stopped or failed instance")
                 metadata = vm.metadata or {}
                 if vm.lifecycle_state == "RUNNING" and not metadata.get("ssh_authorized_keys"):
@@ -230,8 +240,8 @@ class Deployment:
                         "Unrelated boot storage")
                 disks[d.id] = int(d.size_in_gbs)
                 volumes[d.id] = d
-        remaining = [s for s in PLAN if s.name not in vms]
-        require(sum(disks.values()) + sum(s.gb for s in remaining) <= 200, "200 GB limit exceeded")
+        remaining = [s for s in self.plan if s.name not in vms]
+        require(sum(disks.values()) + sum(s.gb for s in remaining) <= self.disk_limit, "Storage limit exceeded")
         require(len(disks) <= len(vms), "Orphaned boot volume")
         ready = {}
         if any(vm.lifecycle_state == "RUNNING" for vm in vms.values()):
@@ -245,7 +255,7 @@ class Deployment:
                 links = [x.vnic_id for x in nics if x.instance_id == vm.id and x.lifecycle_state == "ATTACHED"]
                 if not boots or not links or boots[0] not in disks:
                     continue
-                require(len(boots) == len(links) == 1 and disks.get(boots[0]) == BY_NAME[name].gb, "Attachment or disk drift")
+                require(len(boots) == len(links) == 1 and disks.get(boots[0]) == self.by_name[name].gb, "Attachment or disk drift")
                 self.check_performance(name, volumes[boots[0]])
                 nic = self.net.get_vnic(links[0]).data
                 require(nic.subnet_id == self.subnet and nic.is_primary, "Wrong network")
@@ -258,7 +268,7 @@ class Deployment:
         if len(ready) < len(vms) or len(vms) != len(disks):
             print("Waiting for provisioning to settle.")
             return None
-        print(f"Verified {len(vms)}/3 running with expected disk and public IPv4.")
+        print(f"Verified {len(vms)}/{len(self.plan)} running with expected disk and public IPv4.")
         return remaining
 
     def check_performance(self, name, disk):
@@ -316,7 +326,7 @@ class Deployment:
         wanted = {s.shape for s in remaining}
         query = [m.CreateCapacityReportShapeAvailabilityDetails(
             instance_shape=sh, instance_shape_config=(
-                m.CapacityReportInstanceShapeConfig(ocpus=ARM_OCPUS, memory_in_gbs=ARM_MEMORY_GB) if sh == ARM else None))
+                m.CapacityReportInstanceShapeConfig(ocpus=self.cpu, memory_in_gbs=self.ram) if sh == ARM else None))
             for sh in sorted(wanted)]
         request = m.CreateComputeCapacityReportDetails(
             compartment_id=self.dest, availability_domain=self.ad, shape_availabilities=query)
@@ -339,7 +349,7 @@ class Deployment:
             require(status in CAPACITY_STATES, "Unsupported capacity response")
             if shape == ARM and row.instance_shape_config is not None:
                 config = row.instance_shape_config
-                require(config.ocpus in (None, ARM_OCPUS) and config.memory_in_gbs in (None, ARM_MEMORY_GB),
+                require(config.ocpus in (None, self.cpu) and config.memory_in_gbs in (None, self.ram),
                         "Unexpected A1 report size")
             if status == NO_HOST:
                 self.shortages.add(shape)
@@ -348,7 +358,7 @@ class Deployment:
             result[shape] = (1 if count is None else count) if status == "AVAILABLE" else 0
             availability = "有余量" if result[shape] else "不可用"
             reported = "未提供" if count is None else count
-            size = " · 4 核 24 GB" if shape == ARM else ""
+            size = f" · {self.cpu} 核 {self.ram} GB" if shape == ARM else ""
             log.add(f"{LABEL[shape]} · {availability} · {status} · OCI 报告数量 {reported}{size}")
         require(set(result) == wanted, "Incomplete capacity report")
         return result, received_ns
@@ -365,7 +375,7 @@ class Deployment:
         return max(good, key=lambda i:i.time_created).id
 
     def prepare(self, spec, image):
-        cfg = m.LaunchInstanceShapeConfigDetails(ocpus=ARM_OCPUS, memory_in_gbs=ARM_MEMORY_GB) if spec.shape == ARM else None
+        cfg = m.LaunchInstanceShapeConfigDetails(ocpus=self.cpu, memory_in_gbs=self.ram) if spec.shape == ARM else None
         details = m.LaunchInstanceDetails(
             availability_domain=self.ad, compartment_id=self.dest, display_name=spec.name,
             shape=spec.shape, shape_config=cfg, metadata={"ssh_authorized_keys":key(spec)},
@@ -373,11 +383,15 @@ class Deployment:
                             boot_volume_size_in_gbs=spec.gb, boot_volume_vpus_per_gb=BOOT_VPUS_PER_GB),
             create_vnic_details=m.CreateVnicDetails(subnet_id=self.subnet, assign_public_ip=True))
         # An image refresh must not give an ambiguous launch a second identity.
-        size = f"{ARM_OCPUS}/{ARM_MEMORY_GB}" if cfg else "micro"
+        size = f"{self.cpu}/{self.ram}" if cfg else "micro"
         retry = hashlib.sha256(f"{self.dest}/{spec.name}/{spec.shape}/{size}".encode()).hexdigest()
         return details, retry
 
     def launch(self, spec, prepared, received_ns, log):
+        # The capacity call may have started before the deadline and returned after it.
+        if self.expired():
+            log.add("临时 ARM 创建窗口已关闭，未提交。")
+            return False
         details, retry = prepared
         outcome = "请求未确认"
         started_ns = time.monotonic_ns()
@@ -400,6 +414,9 @@ class Deployment:
             log.add(f"{LABEL[spec.shape]} · {spec.name} · {outcome} · "
                     f"收到报告至调用 SDK {delay:.3f} ms · SDK 请求耗时 {elapsed:.1f} ms")
 
+    def expired(self):
+        return self.stop_at is not None and time.time() >= self.stop_at
+
     def run(self, create):
         self.ready = {}
         self.stage = "网络校验"
@@ -409,7 +426,13 @@ class Deployment:
         if remaining is None:
             return False
         self.stage = "创建记录核对"
+        if self.stop_at is not None and remaining and self.expired():
+            print("临时机到期，已停止尝试。")
+            return True
         if create and not self.ledger.verify(remaining):
+            if self.stop_at is not None:
+                print("临时机已有创建记录，等待核验，不补开。")
+                return False
             print("Previously accepted VM absent from inventory. Holding all launches.")
             return False
         if not remaining:
@@ -489,6 +512,33 @@ class Deployment:
         return False
 
 
+class TrialDeployment(Deployment):
+    """Independent, time-bounded launch in a second quota-limited compartment."""
+    plan = (EXTRA,)
+    by_name = {EXTRA.name: EXTRA}
+    cpu, ram, disk_limit = 2, 12, 50
+
+    def __init__(self, owner):
+        self.root, self.ad, self.subnet, self.sl = owner.root, owner.ad, owner.subnet, owner.sl
+        self.dest = secret("OCI_TRIAL_COMPARTMENT")
+        require(self.dest not in owner.scopes, "Extra compartment must be separate")
+        self.scopes = {self.dest}
+        self.children = owner.children
+        self.stop_at = int(secret("OCI_TRIAL_UNTIL"))
+        require(self.stop_at > 0, "Invalid extra launch cutoff")
+        require(key(EXTRA).split()[1] not in {key(s).split()[1] for s in PLAN}, "Repeated SSH key")
+        self.compute, self.net, self.block, self.iam = owner.compute, owner.net, owner.block, owner.iam
+        self.ready = {}
+        self.images = owner.images
+        self.report_not_before = 0.0
+        self.ledger = LaunchLedger(self.dest, owner.control_receipts, self.plan)
+        self.done_key = "completed/" + self.ledger.markers[EXTRA].split("/")[-1]
+        self.finished = False
+        # No out-of-capacity probes, separate from the primary comparison report.
+        self.controls = None
+        self.monitor_sizes = False
+
+
 def reconcile(deployment, mode):
     from notify import Mailer
     # A failed preflight must not replay notifications or mask the original error.
@@ -505,7 +555,25 @@ def reconcile(deployment, mode):
         active = mailer.active()
         mailer.receipts.delivered()
         print("Email subscription:", "active" if active else "pending confirmation")
-    return complete and sent and len(deployment.ready) == len(PLAN)
+    primary_done = complete and sent and len(deployment.ready) == len(PLAN)
+    trial = deployment.trial
+    if trial is None or trial.finished:
+        return primary_done
+    try:
+        print("独立临时 ARM · 2 核 12 GB · 50 GB · 120 VPU/GB")
+        trial_done = trial.run(mode == "apply")
+        if mode == "apply" and trial.ready:
+            trial.stage = "邮件通知"
+            auth, options = deployment.mail_options
+            trial_done = Mailer(auth, **options).send(trial.ready) and trial_done
+            if trial_done:
+                trial.ledger.receipts.save(trial.done_key, "success")
+                trial.finished = True
+        elif trial_done and trial.expired():
+            trial.finished = True
+    finally:
+        deployment.stage = getattr(trial, "stage", "临时机核验")
+    return primary_done and trial_done
 
 
 def wait_until(deadline):
@@ -535,6 +603,9 @@ def read_switch(deployment, mode, deadline):
                 history = receipts.delivered()
                 deployment.controls = Controls(receipts, history, mode == "apply")
                 deployment.ledger.restore(history)
+                if getattr(deployment, "trial", None) is not None:
+                    deployment.trial.ledger.restore(history)
+                    deployment.trial.finished = deployment.trial.done_key in history
             return True
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             if re.search(r"HTTP (401|403|404)\b", str(exc.stderr)):
@@ -620,7 +691,7 @@ def run_batch(deployment, mode, passes=BATCH_SIZE):
 if __name__ == "__main__":
     try:
         mode = os.environ.get("MODE", "check")
-        print(f"Target: 1 ARM {ARM_OCPUS} OCPUs / {ARM_MEMORY_GB} GB, 2 AMD Micro, "
+        print(f"Primary target: 1 ARM {ARM_OCPUS} OCPUs / {ARM_MEMORY_GB} GB, 2 AMD Micro, "
               f"200 GB total storage, {BOOT_VPUS_PER_GB} VPU/GB per boot volume (potential charges).")
         completed = run_batch(Deployment(), mode, 1 if os.getenv("SINGLE_PASS") == "true" else BATCH_SIZE)
         if completed and mode == "apply":

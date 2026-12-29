@@ -1,11 +1,17 @@
 # OCI free instance plan
 
-A small infrastructure deployment for Singapore West. It checks capacity about once a minute and disables its workflow once all three Ubuntu 24.04 Minimal VMs are running with their expected boot disks and distinct public IPv4 addresses, and OCI has accepted their notifications.
+A small infrastructure deployment for Singapore West. It checks capacity about once a minute and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs are verified, OCI has accepted their notifications and the extra launch is complete or its window has closed.
 
 | Shape | Quantity | Configuration | Boot disk per VM |
 | --- | ---: | --- | ---: |
 | VM.Standard.A1.Flex | 1 | 4 OCPUs, 24 GB memory | 100 GB at 120 VPUs/GB |
 | VM.Standard.E2.1.Micro | 2 | Fixed micro | 50 GB at 120 VPUs/GB |
+
+### Time-limited additional A1
+
+One additional A1 uses 2 OCPUs, 12 GB of memory and a 50 GB boot volume at 120 VPUs/GB. All four machines together can incur PAYG charges, with 6 A1 OCPUs, 36 GB of A1 memory and 250 GB of storage. The additional machine has a separate compartment, resource caps, SSH key, capacity report, retry token and acceptance record. The three primary slots keep their existing configuration and 200 GB cap.
+
+The extra slot requires three Actions secrets. `OCI_TRIAL_COMPARTMENT` identifies the separate compartment, `SSH_TRIAL` holds the public key without its comment and `OCI_TRIAL_UNTIL` is an exclusive Unix timestamp in seconds. An independent, time-limited IAM permission also gates creation. The planner checks the deadline again just before sending the request. It leaves existing instances running, sends a notification after verification and never replenishes an accepted slot. The cutoff is fixed in advance. It does not track early credit exhaustion.
 
 **Potential storage charges.** New boot volumes request Ultra High Performance (120 VPUs/GB). A 200 GB capacity allowance alone does not establish a performance discount. Budget alerts do not stop spending. The workflow leaves existing volumes unchanged.
 
@@ -17,7 +23,7 @@ It refuses unexpected resource usage, waits on in-progress launches and pauses O
 
 ## Capacity and launch diagnostics
 
-Each pass validates the network, instance inventory and 200 GB storage ceiling. Each batch resolves the latest compatible Ubuntu Minimal image once per missing shape. After a fresh image lookup, it rechecks the inventory before using the prepared requests and retry tokens. A changed plan cancels that pass. The capacity report is the last OCI call before the first launch. The planner sends eligible requests serially, without a fixed pause between slots. It skips only the affected shape on either recognized host capacity error. A 429 stops all submissions and starts a shared cooldown. Missing counts permit one attempt per available shape.
+Each pass validates the network, instance inventory and each compartment’s storage ceiling. Each batch resolves the latest compatible Ubuntu Minimal image once per missing shape. After a fresh image lookup, it rechecks the inventory before using the prepared requests and retry tokens. A changed plan cancels that pass. The capacity report is the last OCI call before the first launch. The planner sends eligible requests serially, without a fixed pause between slots. It skips only the affected shape on either recognized host capacity error. A 429 stops all submissions and starts a shared cooldown. Missing counts permit one attempt per available shape.
 
 The job log and run summary show report time (UTC+8), ARM and AMD shape names, reported counts, and each launch result. The first timing measures time from the SDK returning the report until the call to the launch method. Later timings include time waiting on earlier requests. The second timing measures the duration of the launch call itself. Neither timing indicates the time taken to boot.
 
@@ -25,7 +31,7 @@ Run the offline checks with `python -m unittest -v` on Python 3.12 with the OCI 
 
 ### Read-only comparison and volume checks
 
-The live A1 request always uses 4 OCPUs and 24 GB. While A1 is missing, a separate read-only report after the live path samples 1/6, 2/12 and 3/18 OCPU/GB pairs. A successful submission takes priority over the comparison. Results are matched by CPU and memory. If the API cannot distinguish rows, the job switches to a rotating single-size observation. These results cannot select a launch size or trigger a launch.
+The primary A1 request always uses 4 OCPUs and 24 GB. While A1 is missing, a separate read-only report after the live path samples 1/6, 2/12 and 3/18 OCPU/GB pairs. A successful submission takes priority over the comparison. Results are matched by CPU and memory. If the API cannot distinguish rows, the job switches to a rotating single-size observation. These results cannot select a launch size or trigger a launch.
 
 The planner reads each attached boot volume's configured and effective VPUs/GB during verification. A mismatch or missing value produces a workflow warning. It never changes or replaces that volume, and still delivers the normal ready notification.
 
