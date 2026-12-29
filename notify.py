@@ -51,6 +51,8 @@ class Receipts:
     def save(self, context, state):
         body = dict(state=state, context=context,
                     description="Notification accepted" if state == "success" else "Sending notification")
+        if context.startswith("launched/"):
+            body["description"] = "Instance launch recorded"
         for delay in (0, 2, 5):
             if delay:
                 time.sleep(delay)

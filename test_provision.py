@@ -34,6 +34,11 @@ class LaunchTests(unittest.TestCase):
         self.d.images = {}
         self.d.report_not_before = 0.0
         self.d.dest, self.d.ad, self.d.subnet = "test", "example", "subnet-placeholder"
+        self.receipts = Mock()
+        self.saved = set()
+        self.receipts.delivered.side_effect = self.saved.copy
+        self.receipts.save.side_effect = lambda marker, state: self.saved.add(marker)
+        self.d.ledger = p.LaunchLedger(self.d.dest, self.receipts)
         self.d.validate_network = Mock()
         self.d.inventory = Mock(side_effect=self.inventory)
         self.d.image = Mock(side_effect=self.image)
@@ -65,6 +70,13 @@ class LaunchTests(unittest.TestCase):
             p.ARM, p.MICRO, p.MICRO, 10, "inventory"])
         calls = self.d.compute.launch_instance.call_args_list
         self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}), 3)
+        configs = self.d.compute.create_compute_capacity_report.call_args.args[0].shape_availabilities
+        query = next(row.instance_shape_config for row in configs if row.instance_shape == p.ARM)
+        self.assertEqual((query.ocpus, query.memory_in_gbs), (4, 24))
+        shape = calls[0].args[0].shape_config
+        self.assertEqual((shape.ocpus, shape.memory_in_gbs), (4, 24))
+        self.assertTrue(all(c.args[0].shape_config is None for c in calls[1:]))
+        self.assertEqual([s.gb for s in p.PLAN], [100, 50, 50])
         for call, spec in zip(calls, p.PLAN, strict=True):
             details = call.args[0]
             self.assertEqual(details.source_details.image_id, "image-placeholder-" + spec.shape)
@@ -75,6 +87,52 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("AMD (" + p.MICRO + ")", text)
         self.assertEqual(text.count("收到报告至调用 SDK"), 3)
         self.assertNotIn("placeholder", text + self.output.getvalue())
+
+    def test_timeout_and_image_refresh_keep_one_token(self):
+        self.d.compute.launch_instance.side_effect = TimeoutError()
+        for image in ("first", "newer"):
+            self.d.images[p.ARM] = image
+            self.d.ledger = p.LaunchLedger(self.d.dest, self.receipts)
+            with self.assertRaises(TimeoutError):
+                self.d.run(True)
+        calls = self.d.compute.launch_instance.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].kwargs["opc_retry_token"], calls[1].kwargs["opc_retry_token"])
+        self.assertFalse(self.saved)
+
+    def test_no_relaunch_if_accepted_vm_temporarily_invisible(self):
+        self.d.run(True)
+        self.assertEqual(len(self.saved), 3)
+        self.assertTrue(all(s.startswith("launched/") and "test" not in s for s in self.saved))
+        self.assertFalse(self.d.run(True))
+        self.d.ledger = p.LaunchLedger(self.d.dest, self.receipts)
+        self.assertFalse(self.d.run(True))
+        self.assertEqual(self.d.compute.launch_instance.call_count, 3)
+        self.assertEqual(self.d.compute.create_compute_capacity_report.call_count, 1)
+
+    def test_partial_success_survives_later_error(self):
+        self.d.compute.launch_instance.side_effect = [None, TimeoutError()]
+        with self.assertRaises(TimeoutError):
+            self.d.run(True)
+        self.assertEqual(self.saved, {self.d.ledger.markers[p.PLAN[0]]})
+        self.d.ledger = p.LaunchLedger(self.d.dest, self.receipts)
+        self.assertFalse(self.d.run(True))
+        self.assertEqual(self.d.compute.launch_instance.call_count, 2)
+
+    def test_receipt_error_prevents_launch(self):
+        self.receipts.delivered.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            self.d.run(True)
+        self.d.compute.launch_instance.assert_not_called()
+
+    def test_no_resubmit_after_observing_existing_slot(self):
+        self.rows = [report_row(p.MICRO, 0)]
+        self.d.inventory.side_effect = [list(p.PLAN[1:]), list(p.PLAN[1:]), list(p.PLAN)]
+        self.assertFalse(self.d.run(True))
+        self.assertEqual(len(self.saved), 1)
+        self.d.ledger = p.LaunchLedger(self.d.dest, self.receipts)
+        self.assertFalse(self.d.run(True))
+        self.d.compute.launch_instance.assert_not_called()
 
     def test_capacity_lost_on_one_shape(self):
         self.d.compute.launch_instance.side_effect = [
@@ -141,10 +199,10 @@ class LaunchTests(unittest.TestCase):
              patch.object(p.time, "sleep", side_effect=advance), \
              patch.object(p, "workflow_active", return_value=True):
             self.assertFalse(p.run_batch(self.d, "apply"))
-        self.assertEqual(reports, [4 + i * 60 for i in range(10)])
+        self.assertEqual(reports, [4 + i * 60 for i in range(60)])
         self.assertEqual(self.d.image.call_count, 2)
-        self.assertEqual(self.d.validate_network.call_count, 10)
-        self.assertEqual(self.d.inventory.call_count, 11)
+        self.assertEqual(self.d.validate_network.call_count, 60)
+        self.assertEqual(self.d.inventory.call_count, 61)
         self.d.compute.launch_instance.assert_not_called()
 
 
@@ -180,6 +238,11 @@ class MinuteBatchTests(unittest.TestCase):
         p.run_batch(None, "check")
         self.check.assert_called_once_with(None, "check")
         self.active.assert_not_called()
+
+    def test_live_one_pass(self):
+        self.assertFalse(p.run_batch(None, "apply", 1))
+        self.check.assert_called_once_with(None, "apply")
+        self.active.assert_called_once()
 
     def test_disabling_stops_batch(self):
         self.active.side_effect = [True, False]

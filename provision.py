@@ -11,6 +11,7 @@ from pathlib import Path
 
 import oci
 from oci.core import models as m
+from notify import Receipts
 
 REGION = "ap-singapore-2"
 LOCAL_TIME = timezone(timedelta(hours=8))
@@ -18,7 +19,9 @@ ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
 POLL_SECONDS = 60
-BATCH_SIZE = 10
+BATCH_SIZE = 60
+ARM_OCPUS = 4
+ARM_MEMORY_GB = 24
 
 
 class RunLog:
@@ -83,6 +86,33 @@ def key(spec):
             "Invalid SSH public key")
     return " ".join(parts) + " " + spec.name
 
+
+class LaunchLedger:
+    """One durable acceptance marker per planned VM, never per attempt."""
+    def __init__(self, dest, receipts):
+        self.receipts = receipts
+        self.markers = {
+            s: "launched/" + hashlib.sha256(f"{dest}/{s.name}".encode()).hexdigest()[:32]
+            for s in PLAN
+        }
+        self.known = None
+
+    def verify(self, remaining):
+        if self.known is None:
+            # A fresh runner must successfully read the shared history before launching.
+            history = self.receipts.delivered()
+            self.known = {s for s, marker in self.markers.items() if marker in history}
+        for spec in PLAN:
+            if spec not in remaining:
+                self.accept(spec)
+        return self.known.isdisjoint(remaining)
+
+    def accept(self, spec):
+        if spec not in self.known:
+            self.receipts.save(self.markers[spec], "success")
+            self.known.add(spec)
+
+
 class Deployment:
     def __init__(self):
         self.root = secret("OCI_TENANCY")
@@ -99,6 +129,7 @@ class Deployment:
         self.ready = {}
         self.images = {}
         self.report_not_before = 0.0
+        self.ledger = LaunchLedger(self.dest, Receipts())
         self.compute = oci.core.ComputeClient(auth, **kw)
         self.block = oci.core.BlockstorageClient(auth, **kw)
         self.net = oci.core.VirtualNetworkClient(auth, **kw)
@@ -129,7 +160,7 @@ class Deployment:
                 spec = BY_NAME[n]
                 require(vm.shape == spec.shape and vm.availability_domain == self.ad, "Shape or AD drift")
                 if spec.shape == ARM:
-                    require(vm.shape_config.ocpus == 2 and vm.shape_config.memory_in_gbs == 12, "A1 size drift")
+                    require(vm.shape_config.ocpus == ARM_OCPUS and vm.shape_config.memory_in_gbs == ARM_MEMORY_GB, "A1 size drift")
                 require(vm.lifecycle_state in ("RUNNING", "PROVISIONING", "STARTING"), "Check stopped or failed instance")
                 metadata = vm.metadata or {}
                 if vm.lifecycle_state == "RUNNING" and not metadata.get("ssh_authorized_keys"):
@@ -176,7 +207,7 @@ class Deployment:
         wanted = {s.shape for s in remaining}
         query = [m.CreateCapacityReportShapeAvailabilityDetails(
             instance_shape=sh, instance_shape_config=(
-                m.CapacityReportInstanceShapeConfig(ocpus=2, memory_in_gbs=12) if sh == ARM else None))
+                m.CapacityReportInstanceShapeConfig(ocpus=ARM_OCPUS, memory_in_gbs=ARM_MEMORY_GB) if sh == ARM else None))
             for sh in sorted(wanted)]
         request = m.CreateComputeCapacityReportDetails(
             compartment_id=self.dest, availability_domain=self.ad, shape_availabilities=query)
@@ -215,15 +246,16 @@ class Deployment:
         return max(good, key=lambda i:i.time_created).id
 
     def prepare(self, spec, image):
-        cfg = m.LaunchInstanceShapeConfigDetails(ocpus=2, memory_in_gbs=12) if spec.shape == ARM else None
+        cfg = m.LaunchInstanceShapeConfigDetails(ocpus=ARM_OCPUS, memory_in_gbs=ARM_MEMORY_GB) if spec.shape == ARM else None
         details = m.LaunchInstanceDetails(
             availability_domain=self.ad, compartment_id=self.dest, display_name=spec.name,
             shape=spec.shape, shape_config=cfg, metadata={"ssh_authorized_keys":key(spec)},
             source_details=m.InstanceSourceViaImageDetails(source_type="image", image_id=image,
                             boot_volume_size_in_gbs=spec.gb, boot_volume_vpus_per_gb=10),
             create_vnic_details=m.CreateVnicDetails(subnet_id=self.subnet, assign_public_ip=True))
-        # Reuse a per-slot retry token across runs for ambiguous responses.
-        retry = hashlib.sha256((self.dest + spec.name + image + key(spec)).encode()).hexdigest()
+        # An image refresh must not give an ambiguous launch a second identity.
+        size = f"{ARM_OCPUS}/{ARM_MEMORY_GB}" if cfg else "micro"
+        retry = hashlib.sha256(f"{self.dest}/{spec.name}/{spec.shape}/{size}".encode()).hexdigest()
         return details, retry
 
     def launch(self, spec, prepared, received_ns, log):
@@ -255,6 +287,9 @@ class Deployment:
         remaining = self.inventory()
         if remaining is None:
             return False
+        if create and not self.ledger.verify(remaining):
+            print("Previously accepted VM absent from inventory. Holding all launches.")
+            return False
         if not remaining:
             return True
 
@@ -274,7 +309,7 @@ class Deployment:
             print("Inventory changed during preparation. Deferring launches.")
             return False
         log = RunLog()
-        launched = False
+        launched = []
         try:
             available, received_ns = self.capacity(remaining, log)
             if not create:
@@ -287,11 +322,15 @@ class Deployment:
                     continue
                 if self.launch(spec, prepared[spec], received_ns, log):
                     available[spec.shape] -= 1
-                    launched = True
+                    launched.append(spec)
                 else:
                     available[spec.shape] = 0
         finally:
             log.flush()
+            # Keep the capacity-to-launch path free of GitHub calls. Save earlier
+            # successes even if a later request failed or was throttled.
+            for spec in launched:
+                self.ledger.accept(spec)
         if launched:
             time.sleep(10)
             return self.inventory() == []
@@ -333,17 +372,17 @@ def workflow_active():
     return response.stdout.strip() == "active"
 
 
-def run_batch(deployment, mode):
+def run_batch(deployment, mode, passes=BATCH_SIZE):
     if mode != "apply":
         return reconcile(deployment, mode)
     deadline = time.monotonic()
-    for number in range(1, BATCH_SIZE + 1):
+    for number in range(1, passes + 1):
         wait_until(deadline)
         deadline = time.monotonic() + POLL_SECONDS
         if not workflow_active():
             print("Workflow disabled. Ending this batch.")
             return False
-        print(f"第 {number}/{BATCH_SIZE} 轮 · {datetime.now(LOCAL_TIME).isoformat(timespec='seconds')}",
+        print(f"第 {number}/{passes} 轮 · {datetime.now(LOCAL_TIME).isoformat(timespec='seconds')}",
               flush=True)
         if reconcile(deployment, mode):
             return True
@@ -353,7 +392,8 @@ def run_batch(deployment, mode):
 if __name__ == "__main__":
     try:
         mode = os.environ.get("MODE", "check")
-        completed = run_batch(Deployment(), mode)
+        print(f"Target: 1 ARM {ARM_OCPUS} OCPUs / {ARM_MEMORY_GB} GB, 2 AMD Micro, 200 GB total storage.")
+        completed = run_batch(Deployment(), mode, 1 if os.getenv("SINGLE_PASS") == "true" else BATCH_SIZE)
         if completed and mode == "apply":
             with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
                 out.write("complete=true\n")

@@ -4,8 +4,10 @@ A small infrastructure deployment for Singapore West. It checks capacity about o
 
 | Shape | Quantity | Configuration | Boot disk per VM |
 | --- | ---: | --- | ---: |
-| VM.Standard.A1.Flex | 1 | 2 OCPUs, 12 GB memory | 100 GB |
+| VM.Standard.A1.Flex | 1 | 4 OCPUs, 24 GB memory | 100 GB |
 | VM.Standard.E2.1.Micro | 2 | Fixed micro | 50 GB |
+
+This plan targets a PAYG tenancy with a verified A1 monthly zero-price tier of 3,000 OCPU-hours and 18,000 GB-hours. A 31-day month consumes 2,976 OCPU-hours and 17,856 GB-hours. The tier is shared across the tenancy. Check your own current subscription, other usage, home region and storage before enabling. Compartment quotas limit resources and cannot guarantee a zero bill.
 
 The workflow only starts on a schedule or manual dispatch from the default branch. Manual runs default to read-only checks. A commissioning test verifies self-disablement while provisioning is disarmed. The planner never deletes resources or upgrades the account. The deployment depends on dedicated OCI compartment quotas, a restricted API identity, an existing subnet and SSH keys. No account identifiers, keys or generated inventories are committed here.
 
@@ -21,11 +23,17 @@ Run the offline checks with `python -m unittest -v test_provision` on Python 3.1
 
 ## Timing and recovery
 
-Each production job makes at most ten passes with a target interval of 60 seconds. It uses a monotonic clock, never sends catch-up bursts and stops early once deployment and notifications are complete. Read-only checks still run just once. The workflow checks its enabled state before each pass.
+Each regular production job makes at most 60 passes with a target interval of 60 seconds. It uses a monotonic clock, never sends catch-up bursts and stops early once deployment and notifications are complete. Read-only checks still run just once. The workflow checks its enabled state before each pass.
 
-A separate ten-minute environment timer runs alongside the batch. Only the timer job waits without a runner. When its delay ends it checks that the workflow is still enabled, then queues one follow-up batch using the built-in GitHub token. Check the **reconcile** job for individual results while the workflow shows **Waiting**. Slow requests, throttling, queuing and runner startup can change the actual interval between checks. The original cron is a fallback.
+A ten-minute environment timer runs alongside the batch without occupying a runner during its wait. When its delay ends it checks that the workflow is still enabled and pre-queues one follow-up batch using the built-in GitHub token. The next batch waits for the current run to finish. Check the **reconcile** job for individual results while the workflow shows **Waiting**. Slow requests, throttling, queuing and runner startup can change the actual interval between checks. An hourly cron is a fallback.
 
-The production concurrency group permits one active run and one pending run. Manual **check** is read-only. Use **resume** to restart a stopped timer without immediately submitting a launch, or **apply** to check and start retries now. Disable the workflow to stop new runs. The timer refuses rapid retries if the environment delay is removed.
+The production concurrency group permits one active run and one pending run. Manual **check** is read-only. **apply-once** runs one live pass when armed and never queues a successor. Use **resume** to restart a stopped timer without immediately submitting a launch, or **apply** to check and start retries now. Disable the workflow to stop new runs. The timer refuses rapid retries if the environment delay is removed.
+
+## Preventing duplicate launches
+
+Before submitting, the job checks inventory for all three expected names, shapes, disks and network attachments. A provisioning VM pauses submissions. Unexpected or duplicate VMs, extra storage and failed inventory reads block launches. The dedicated compartment has caps of 4 A1 OCPUs, 24 GB A1 memory, two Micro slots and 200 GB total block storage.
+
+Every planned VM has a stable OCI retry token, including across image refreshes. Tokens have a limited lifetime. The job also stores an opaque commit status after a launch is accepted or a VM is verified. If a previously recorded VM disappears from the list, the planner holds launches for manual review. This also prevents automatic replacement after a deliberate deletion. A crash before the receipt write relies on inventory, the retry token and compartment quotas. Keep the fixed receipt revision unchanged.
 
 ## Email notifications
 
