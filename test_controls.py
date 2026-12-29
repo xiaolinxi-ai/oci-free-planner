@@ -1,0 +1,243 @@
+"""Offline checks for the one-time trial, status reads, cooldown and disk readback."""
+import io
+import subprocess
+import unittest
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import oci
+import provision as p
+import test_provision as base
+from controls import Controls, retry_after
+
+
+def empty_response():
+    return oci.exceptions.ServiceError(500, "InternalError", {}, "Out of capacity for shape VM.Standard.A1.Flex")
+
+
+class ControlTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 10000
+        self.enterContext(patch.object(p.time, "time", side_effect=lambda: self.now))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.history = set()
+        self.receipts = Mock()
+        self.receipts.save.side_effect = lambda marker, state: self.history.add(marker)
+        self.candidates = {"arm": p.PLAN[0], "amd": p.PLAN[1]}
+        self.live = self.restore()
+        self.live.begin()
+
+    def restore(self):
+        return Controls(self.receipts, self.history.copy(), True)
+
+    def test_trial_limits_survive_runner_replacement(self):
+        for i in range(4):
+            c = self.restore()
+            c.begin()
+            self.assertEqual(c.reserve(self.candidates), p.PLAN[i % 2])
+            c.finish()
+            self.now += 899
+            self.assertIsNone(self.restore().reserve(self.candidates))
+            self.now += 1
+        self.assertEqual(len(self.restore().probes), 4)
+        self.assertFalse(self.restore().eligible())
+        self.now += 86400
+        self.restore().begin()
+        self.assertFalse(self.restore().eligible())
+
+    def test_deadline_even_with_unused_slots(self):
+        self.now += 3600
+        self.assertIsNone(self.restore().reserve(self.candidates))
+
+    def test_incomplete_reservation_never_replayed(self):
+        self.live.reserve(self.candidates)
+        self.now += 1000
+        self.assertFalse(self.restore().eligible())
+
+    def test_write_error_aborts_reservation(self):
+        self.receipts.save.side_effect = RuntimeError("failure")
+        with self.assertRaises(RuntimeError):
+            self.live.reserve(self.candidates)
+        self.assertFalse(self.live.probes)
+
+    def test_late_reservation_cannot_start_after_deadline(self):
+        self.receipts.save.side_effect = lambda *_: setattr(self,"now",self.now+3601)
+        self.assertIsNone(self.live.reserve(self.candidates))
+
+    def test_persistent_cooldown_honors_retry_after_and_recovers(self):
+        self.live.throttle({"Retry-After":"550"})
+        self.assertEqual(self.restore().cooling(), 550)
+        self.assertTrue(self.restore().paused)
+        self.now += 550
+        self.restore().throttle({})
+        self.assertEqual(self.restore().cooling(), 600)
+        self.now += 600
+        self.restore().recovered()
+        self.assertEqual(self.restore().level, 0)
+        self.restore().throttle({})
+        self.assertEqual(self.restore().cooling(), 300)
+
+    def test_date_or_missing_retry_after(self):
+        self.assertEqual(retry_after({"retry-after":"Thu, 01 Jan 1970 00:15:00 GMT"}, 30),870)
+        self.assertEqual(retry_after({"ReTrY-AfTeR":"ignored"}, 30),0)
+
+    def test_readonly_never_writes(self):
+        readonly = Controls(self.receipts, set(), False)
+        self.receipts.save.reset_mock()
+        readonly.begin()
+        self.assertIsNone(readonly.reserve(self.candidates))
+        readonly.pause()
+        self.receipts.save.assert_not_called()
+
+
+class LivePathTests(unittest.TestCase):
+    def setUp(self):
+        self.base = base.LaunchTests("test_immediate_submission_and_boot_sizes")
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        self.d = self.base.d
+        self.base.now = 0
+        self.d.control_receipts = self.base.receipts
+        self.base.rows = [base.report_row(p.ARM, 0), base.report_row(p.MICRO, 0)]
+        self.submit = self.d.compute.launch_instance
+        self.report = self.d.compute.create_compute_capacity_report
+        self.enterContext(patch.object(p.time, "time", side_effect=lambda: 10000 + self.base.now))
+
+    def test_all_missing_60_passes_only_four_extra_attempts(self):
+        self.submit.side_effect = empty_response()
+        self.base.simulate_batch(60)
+        calls = self.submit.call_args_list
+        self.assertEqual([c.args[0].shape for c in calls], [p.ARM,p.MICRO]*2)
+        self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}),2)
+        for c in calls:
+            req = c.args[0]
+            self.assertEqual(req.source_details.boot_volume_vpus_per_gb,120)
+            if req.shape == p.ARM:
+                self.assertEqual((req.shape_config.ocpus,req.shape_config.memory_in_gbs), (4,24))
+                self.assertEqual(req.source_details.boot_volume_size_in_gbs,100)
+            else:
+                self.assertEqual(req.source_details.boot_volume_size_in_gbs,50)
+        self.assertEqual(self.report.call_count,60)
+
+    def test_readonly_samples_without_starting_trial(self):
+        self.d.monitor_sizes = True
+        self.d.mail_options = ({},{})
+        self.report.side_effect = [self.base.unavailable(), self.observations()]
+        with patch("notify.Mailer"):
+            p.run_batch(self.d,"check")
+        self.assertFalse(self.base.saved)
+        self.submit.assert_not_called()
+
+    def test_unsupported_never_probed(self):
+        for row in self.base.rows:
+            row.availability_status = "HARDWARE_NOT_SUPPORTED"
+        self.base.simulate_batch(1)
+        self.submit.assert_not_called()
+
+    def test_first_amd_accepted_not_repeated_on_stale_inventory(self):
+        self.base.rows[0].availability_status = "HARDWARE_NOT_SUPPORTED"
+        self.base.simulate_batch(3)
+        self.submit.assert_called_once()
+        self.assertEqual(self.submit.call_args.args[0].display_name,"sg-amd-01")
+        self.assertTrue(any(key.startswith("launched/") for key in self.base.saved))
+
+    def test_only_second_micro_missing(self):
+        self.d.inventory.side_effect = lambda:[p.PLAN[2]]
+        self.base.rows = [base.report_row(p.MICRO,0)]
+        self.submit.side_effect = empty_response()
+        self.base.simulate_batch(1)
+        self.assertEqual(self.submit.call_args.args[0].display_name,"sg-amd-02")
+
+    def test_no_implicit_probe_after_rejected_normal_attempt(self):
+        self.base.rows[0] = base.report_row(p.ARM,1)
+        self.submit.side_effect = empty_response()
+        self.base.simulate_batch(1)
+        self.submit.assert_called_once()
+        self.assertFalse(self.d.controls.probes)
+
+    def test_alt_message_does_not_block_other_shape(self):
+        self.base.rows = [base.report_row(p.ARM,1),base.report_row(p.MICRO,1)]
+        self.submit.side_effect = [empty_response(),None]
+        self.base.simulate_batch(1)
+        self.assertEqual([c.args[0].shape for c in self.submit.call_args_list],[p.ARM,p.MICRO])
+
+    def test_permanent_failures_not_classified_as_capacity(self):
+        for code,status in [("LimitExceeded",400),("QuotaExceeded",409),("NotAuthorized",403),
+                            ("TooManyRequests",429)]:
+            self.assertFalse(p.no_host(oci.exceptions.ServiceError(status,code,{},"Out of host capacity")))
+
+    def test_unknown_launch_pauses_probes_even_with_new_runner(self):
+        self.submit.side_effect = oci.exceptions.RequestException("private")
+        self.base.simulate_batch(20)
+        self.submit.assert_called_once()
+        self.assertTrue(Controls(self.base.receipts,self.base.saved,True).paused)
+
+    def test_read_switch_timeout_skips_round_only(self):
+        err = subprocess.TimeoutExpired("gh",15)
+        self.submit.side_effect = empty_response()
+        self.base.simulate_batch(3,[True,err,err,err,True])
+        self.assertEqual(self.report.call_count,2)
+        self.assertEqual(self.base.now,120)
+        self.assertIn("跳过本轮",self.base.output.getvalue())
+
+    def test_disabled_during_retry(self):
+        self.base.simulate_batch(1,[subprocess.TimeoutExpired("gh",15),False])
+        self.report.assert_not_called()
+        self.submit.assert_not_called()
+
+    def test_status_read_retry(self):
+        self.base.receipts.delivered.side_effect = [subprocess.TimeoutExpired("gh",15),set()]
+        self.submit.side_effect = empty_response()
+        self.base.simulate_batch(1)
+        self.submit.assert_called_once()
+        self.assertEqual(self.base.receipts.delivered.call_count,2)
+
+    def test_429_delays_following_passes_across_restart(self):
+        self.submit.side_effect = oci.exceptions.ServiceError(429,"TooManyRequests",{"Retry-After":"570"},"private")
+        self.base.simulate_batch(2)
+        self.d.controls = None
+        self.base.simulate_batch(11)
+        self.assertEqual(self.report.call_count,2)
+        self.submit.assert_called_once()
+        self.assertEqual(self.d.controls.level,0)
+        self.assertTrue(self.d.controls.paused)
+
+    def observations(self):
+        data = []
+        for n in (3,1,2):
+            row = base.report_row(p.ARM,1)
+            row.instance_shape_config = p.m.CapacityReportInstanceShapeConfig(ocpus=n,memory_in_gbs=n*6)
+            data.append(row)
+        return SimpleNamespace(data=p.m.ComputeCapacityReport(shape_availabilities=data))
+
+    def test_small_sizes_cannot_trigger_any_launch(self):
+        self.d.monitor_sizes = True
+        self.base.receipts.delivered.side_effect = lambda:{"poll/v1/pause"}
+        self.report.side_effect = [self.base.unavailable(), self.observations()]
+        self.base.simulate_batch(1)
+        self.submit.assert_not_called()
+        self.assertIn("1 核 6 GB AVAILABLE · 2 核 12 GB AVAILABLE · 3 核 18 GB AVAILABLE", self.base.output.getvalue())
+
+    def test_unlabelled_samples_rotate_without_guessing(self):
+        self.d.monitor_sizes = True
+        log = p.RunLog()
+        self.base.rows = [base.report_row(p.ARM,1)]
+        for _ in range(4):
+            self.d.observe_sizes(log)
+        requests = [c.args[0].shape_availabilities for c in self.report.call_args_list]
+        self.assertEqual([len(q) for q in requests],[3,1,1,1])
+        self.assertEqual([q[0].instance_shape_config.ocpus for q in requests[1:]],[1,2,3])
+        self.submit.assert_not_called()
+
+    def test_disk_readback_and_tuning_warning(self):
+        self.d.block=Mock()
+        self.d.block.get_boot_volume.return_value.data = p.m.BootVolume(id="private",vpus_per_gb=120)
+        self.d.check_performance("sg-arm-01",p.m.BootVolume(id="private"))
+        self.assertIn("配置 120 · 当前 120",self.base.output.getvalue())
+        self.assertNotIn("::warning::",self.base.output.getvalue())
+        self.d.check_performance("sg-amd-01",p.m.BootVolume(vpus_per_gb=120,auto_tuned_vpus_per_gb=10))
+        self.assertIn("::warning::sg-amd-01",self.base.output.getvalue())
+        self.assertNotIn("private",self.base.output.getvalue())
+        self.d.block.update_boot_volume.assert_not_called()
+        self.submit.assert_not_called()

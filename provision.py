@@ -3,6 +3,7 @@ import os
 import sys
 import hashlib
 import ipaddress
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ import oci
 from oci._vendor.requests import exceptions as http_errors
 from oci.core import models as m
 from notify import Receipts
+from controls import Controls
 
 REGION = "ap-singapore-2"
 LOCAL_TIME = timezone(timedelta(hours=8))
@@ -27,6 +29,9 @@ BATCH_SECONDS = 61 * 60  # Leave time to finish the last pass before the 65-minu
 ARM_OCPUS = 4
 ARM_MEMORY_GB = 24
 BOOT_VPUS_PER_GB = 120  # Ultra High Performance on every new boot volume, potentially billable.
+OBSERVE_ONLY = ((1, 6), (2, 12), (3, 18))
+NO_HOST = "OUT_OF_HOST_CAPACITY"
+CAPACITY_STATES = ("AVAILABLE", NO_HOST, "HARDWARE_NOT_SUPPORTED")
 
 
 class RunLog:
@@ -69,6 +74,14 @@ class Guard(Exception):
 def require(ok, why):
     if not ok:
         raise Guard(why)
+
+
+def no_host(exc):
+    # Only treat a definite capacity rejection as safe to continue on another shape.
+    return (exc.status in (400, 409, 500) and
+            exc.code not in ("LimitExceeded", "QuotaExceeded", "TooManyRequests") and
+            re.search(r"\bout of (?:host capacity|capacity for shape)\b",
+                      exc.message or "", re.IGNORECASE) is not None)
 
 
 def transient_reason(exc):
@@ -132,11 +145,13 @@ class LaunchLedger:
         }
         self.known = None
 
+    def restore(self, history):
+        self.known = {s for s, marker in self.markers.items() if marker in history}
+
     def verify(self, remaining):
         if self.known is None:
             # A fresh runner must successfully read the shared history before launching.
-            history = self.receipts.delivered()
-            self.known = {s for s, marker in self.markers.items() if marker in history}
+            self.restore(self.receipts.delivered())
         for spec in PLAN:
             if spec not in remaining:
                 self.accept(spec)
@@ -149,6 +164,10 @@ class LaunchLedger:
 
 
 class Deployment:
+    controls = None
+    monitor_sizes = False
+    single_size_index = None
+
     def __init__(self):
         self.root = secret("OCI_TENANCY")
         self.dest = secret("OCI_COMPARTMENT")
@@ -165,6 +184,8 @@ class Deployment:
         self.images = {}
         self.report_not_before = 0.0
         self.ledger = LaunchLedger(self.dest, Receipts())
+        self.control_receipts = self.ledger.receipts
+        self.monitor_sizes = True
         self.compute = oci.core.ComputeClient(auth, **kw)
         self.block = oci.core.BlockstorageClient(auth, **kw)
         self.net = oci.core.VirtualNetworkClient(auth, **kw)
@@ -187,7 +208,7 @@ class Deployment:
         children = rows(self.iam.list_compartments, compartment_id=self.root,
                         compartment_id_in_subtree=True, access_level="ANY")
         require({c.id for c in children} == {self.dest} - {self.root}, "Compartment layout changed")
-        vms, disks = {}, {}
+        vms, disks, volumes = {}, {}, {}
         for comp in sorted({self.root, self.dest}):
             for vm in rows(self.compute.list_instances, compartment_id=comp):
                 n = vm.display_name
@@ -208,6 +229,7 @@ class Deployment:
                 require(comp == self.dest and d.lifecycle_state in ("AVAILABLE", "PROVISIONING", "RESTORING"),
                         "Unrelated boot storage")
                 disks[d.id] = int(d.size_in_gbs)
+                volumes[d.id] = d
         remaining = [s for s in PLAN if s.name not in vms]
         require(sum(disks.values()) + sum(s.gb for s in remaining) <= 200, "200 GB limit exceeded")
         require(len(disks) <= len(vms), "Orphaned boot volume")
@@ -224,6 +246,7 @@ class Deployment:
                 if not boots or not links or boots[0] not in disks:
                     continue
                 require(len(boots) == len(links) == 1 and disks.get(boots[0]) == BY_NAME[name].gb, "Attachment or disk drift")
+                self.check_performance(name, volumes[boots[0]])
                 nic = self.net.get_vnic(links[0]).data
                 require(nic.subnet_id == self.subnet and nic.is_primary, "Wrong network")
                 if not nic.public_ip:
@@ -237,6 +260,57 @@ class Deployment:
             return None
         print(f"Verified {len(vms)}/3 running with expected disk and public IPv4.")
         return remaining
+
+    def check_performance(self, name, disk):
+        # Read actual volume settings, never resize or replace a running instance.
+        if getattr(disk, "vpus_per_gb", None) is None:
+            disk = self.block.get_boot_volume(disk.id).data
+        configured = getattr(disk, "vpus_per_gb", None)
+        tuned = getattr(disk, "auto_tuned_vpus_per_gb", None)
+        effective = tuned if tuned is not None else configured
+        def show(v):
+            return str(v) if type(v) is int else "未提供"
+        status = f"{name} · 启动盘 VPU/GB · 配置 {show(configured)} · 当前 {show(effective)}"
+        if configured != BOOT_VPUS_PER_GB or effective != BOOT_VPUS_PER_GB:
+            print(f"::warning::{status} · 未核实为 {BOOT_VPUS_PER_GB}，请检查原卷，不自动修改或重建。")
+        else:
+            print(status)
+
+    def observe_sizes(self, log):
+        # This read is deliberately separate and AFTER the live path. Its results
+        # never enter the map of launchable slots, even if OCI reorders the rows.
+        sizes = OBSERVE_ONLY
+        if self.single_size_index is not None:
+            sizes = (OBSERVE_ONLY[self.single_size_index],)
+            self.single_size_index = (self.single_size_index + 1) % len(OBSERVE_ONLY)
+        query = [m.CreateCapacityReportShapeAvailabilityDetails(
+            instance_shape=ARM, instance_shape_config=m.CapacityReportInstanceShapeConfig(
+                ocpus=cpu, memory_in_gbs=ram)) for cpu, ram in sizes]
+        request = m.CreateComputeCapacityReportDetails(
+            compartment_id=self.dest, availability_domain=self.ad, shape_availabilities=query)
+        try:
+            rows = self.compute.create_compute_capacity_report(request).data.shape_availabilities
+            found = {}
+            for row in rows or []:
+                cfg = row.instance_shape_config
+                size = (cfg.ocpus, cfg.memory_in_gbs) if cfg else (sizes[0] if len(sizes) == 1 else None)
+                require(row.instance_shape == ARM and size in sizes and size not in found
+                        and row.availability_status in CAPACITY_STATES, "Invalid observation")
+                found[size] = row.availability_status
+            require(set(found) == set(sizes), "Incomplete observation")
+        except (oci.exceptions.ServiceError, http_errors.RequestException, Guard,
+                TimeoutError, ConnectionError) as exc:
+            if isinstance(exc, Guard) or getattr(exc, "status", None) == 400:
+                if len(sizes) > 1:
+                    self.single_size_index = 0
+                    log.add("小规格只读报告无法区分，后续按轮次分别查询。")
+                    return
+            elif not transient_reason(exc):
+                raise
+            log.add("小规格只读查询本轮不可用，保留正式检查结果。")
+            return
+        log.add("仅监测 ARM · " + " · ".join(
+            f"{cpu} 核 {ram} GB {found[cpu, ram]}" for cpu, ram in sizes))
 
     def capacity(self, remaining, log):
         wanted = {s.shape for s in remaining}
@@ -256,18 +330,26 @@ class Deployment:
         self.report_not_before = started + POLL_SECONDS
         stamp = datetime.now(LOCAL_TIME).isoformat(timespec="milliseconds")
         log.add(f"收到 OCI 库存报告 {stamp}")
+        log.add(f"正式库存查询耗时 {(time.monotonic() - started) * 1000:.1f} ms")
         result = {}
+        self.shortages = set()
         for row in data.shape_availabilities:
             shape, status, count = row.instance_shape, row.availability_status, row.available_count
             require(shape in wanted and shape not in result, "Unexpected capacity shape")
-            require(status in ("AVAILABLE", "OUT_OF_HOST_CAPACITY", "HARDWARE_NOT_SUPPORTED"),
-                    "Unsupported capacity response")
+            require(status in CAPACITY_STATES, "Unsupported capacity response")
+            if shape == ARM and row.instance_shape_config is not None:
+                config = row.instance_shape_config
+                require(config.ocpus in (None, ARM_OCPUS) and config.memory_in_gbs in (None, ARM_MEMORY_GB),
+                        "Unexpected A1 report size")
+            if status == NO_HOST:
+                self.shortages.add(shape)
             require(count is None or (type(count) is int and count >= 0), "Invalid capacity count")
             # An unspecified count permits only one attempt for an available shape.
             result[shape] = (1 if count is None else count) if status == "AVAILABLE" else 0
             availability = "有余量" if result[shape] else "不可用"
             reported = "未提供" if count is None else count
-            log.add(f"{LABEL[shape]} · {availability} · {status} · OCI 报告数量 {reported}")
+            size = " · 4 核 24 GB" if shape == ARM else ""
+            log.add(f"{LABEL[shape]} · {availability} · {status} · OCI 报告数量 {reported}{size}")
         require(set(result) == wanted, "Incomplete capacity report")
         return result, received_ns
 
@@ -307,7 +389,7 @@ class Deployment:
             if ex.status == 429:
                 outcome = "OCI 限流"
                 raise
-            if "out of host capacity" in (ex.message or "").lower():
+            if no_host(ex):
                 outcome = "创建时主机容量不足 (OUT_OF_HOST_CAPACITY)"
                 return False
             outcome = "OCI 拒绝请求"
@@ -352,33 +434,58 @@ class Deployment:
             return False
         log = RunLog()
         launched = []
+        probe = None
         try:
             self.stage = "库存查询"
             available, received_ns = self.capacity(remaining, log)
             if not create:
                 log.add("只读检查 · 未提交创建请求")
-                return False
-            # No image lookup, inventory API, disk I/O or sleep in this path.
-            # Each missing slot is submitted at most once, serially in plan order.
-            self.stage = "实例创建"
-            for spec in remaining:
-                if available[spec.shape] <= 0:
-                    continue
-                if self.launch(spec, prepared[spec], received_ns, log):
-                    available[spec.shape] -= 1
-                    launched.append(spec)
-                else:
-                    available[spec.shape] = 0
+            elif any(available.values()):
+                # No additional API, disk I/O or sleep before a normal launch.
+                self.stage = "实例创建"
+                for spec in remaining:
+                    if available[spec.shape] <= 0:
+                        continue
+                    if self.launch(spec, prepared[spec], received_ns, log):
+                        available[spec.shape] -= 1
+                        launched.append(spec)
+                    else:
+                        available[spec.shape] = 0
+            elif self.controls and self.controls.eligible() and self.shortages:
+                # Only a complete explicit no-host result can trigger a trial.
+                # Never use the comparison sizes or retry a failed normal launch.
+                candidates = {}
+                for spec in remaining:
+                    if spec.shape in self.shortages:
+                        candidates.setdefault("arm" if spec.shape == ARM else "amd", spec)
+                self.stage = "缺货验证记录"
+                probe = self.controls.reserve(candidates)
+                if probe:
+                    log.add(f"缺货验证 · 第 {len(self.controls.probes)}/4 次 · {probe.name}")
+                    self.stage = "实例创建"
+                    if self.launch(probe, prepared[probe], received_ns, log):
+                        launched.append(probe)
+            else:
+                log.add("本轮无可提交的正式库存，未追加创建。")
         finally:
             log.flush()
             # Keep the capacity-to-launch path free of GitHub calls. Save earlier
             # successes even if a later request failed or was throttled.
             for spec in launched:
                 self.ledger.accept(spec)
+        if probe:
+            self.controls.finish()
         if launched:
             self.stage = "启动后核验"
             time.sleep(10)
             return self.inventory() == []
+        if self.monitor_sizes and ARM in available:
+            self.stage = "小规格只读监测"
+            extra = RunLog()
+            try:
+                self.observe_sizes(extra)
+            finally:
+                extra.flush()
         return False
 
 
@@ -417,6 +524,29 @@ def workflow_active():
     return response.stdout.strip() == "active"
 
 
+def read_switch(deployment, mode, deadline):
+    """False means disabled. None means fail closed for this pass only."""
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            if mode == "apply" and not workflow_active():
+                return False
+            receipts = getattr(deployment, "control_receipts", None)
+            if receipts and deployment.controls is None:
+                history = receipts.delivered()
+                deployment.controls = Controls(receipts, history, mode == "apply")
+                deployment.ledger.restore(history)
+            return True
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            if re.search(r"HTTP (401|403|404)\b", str(exc.stderr)):
+                print("::error::GitHub 权限或工作流配置异常，暂停本批。")
+                raise
+            if attempt == len(RETRY_DELAYS) or time.monotonic() + RETRY_DELAYS[attempt] >= deadline:
+                print("::warning::GitHub 开关或记录未确认，跳过本轮，不提交创建。")
+                return None
+            print(f"GitHub 状态读取中断 · {RETRY_DELAYS[attempt]} 秒后重试")
+            time.sleep(RETRY_DELAYS[attempt])
+
+
 def run_batch(deployment, mode, passes=BATCH_SIZE):
     if mode != "apply":
         passes = 1
@@ -432,14 +562,33 @@ def run_batch(deployment, mode, passes=BATCH_SIZE):
         print(f"第 {number}/{passes} 轮 · {datetime.now(LOCAL_TIME).isoformat(timespec='seconds')}",
               flush=True)
         for attempt in range(len(RETRY_DELAYS) + 1):
-            if mode == "apply" and not workflow_active():
+            active = read_switch(deployment, mode, min(deadline, cutoff))
+            if active is None:
+                break
+            if not active:
                 print("Workflow disabled. Ending this batch.")
                 return False
+            controls = getattr(deployment, "controls", None)
+            if controls:
+                wait = controls.cooling()
+                if wait:
+                    print(f"OCI 限流等待剩余 {wait} 秒，本轮不访问 OCI。")
+                    completed_passes += 1
+                    break
+                controls.begin()
             start = time.monotonic()
             try:
                 complete = reconcile(deployment, mode)
             except (http_errors.RequestException, oci.exceptions.ServiceError,
                     TimeoutError, ConnectionError) as exc:
+                status = getattr(exc, "status", None)
+                if controls and mode == "apply":
+                    if status == 429:
+                        controls.throttle(exc.headers)
+                        completed_passes += 1
+                        break
+                    if deployment.stage == "实例创建" or status in (401, 403, 404):
+                        controls.pause()
                 reason = transient_reason(exc)
                 if not reason:
                     raise
@@ -456,6 +605,8 @@ def run_batch(deployment, mode, passes=BATCH_SIZE):
                         continue
                 print(f"::warning::{info} · 本轮未完成，后续重新核验", flush=True)
                 break
+            if controls:
+                controls.recovered()
             if attempt:
                 print("重试成功，继续正常检查。", flush=True)
             completed_passes += 1

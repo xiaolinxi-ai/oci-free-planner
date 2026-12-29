@@ -13,17 +13,33 @@ This plan targets a PAYG tenancy with a verified A1 monthly zero-price tier of 3
 
 The workflow only starts on a schedule or manual dispatch from the default branch. Manual runs default to read-only checks. A commissioning test verifies self-disablement while provisioning is disarmed. The planner never deletes resources or upgrades the account. The deployment depends on dedicated OCI compartment quotas, a restricted API identity, an existing subnet and SSH keys. No account identifiers, keys or generated inventories are committed here.
 
-It refuses unexpected resource usage, waits on in-progress launches and stops the current batch when OCI throttles it. A capacity report is a snapshot, so allocation can still fail. GitHub may delay or skip scheduled events. Public repositories can have inactive schedules disabled after 60 days.
+It refuses unexpected resource usage, waits on in-progress launches and pauses OCI requests during a shared cooldown when OCI throttles it. A capacity report is a snapshot, so allocation can still fail. GitHub may delay or skip scheduled events. Public repositories can have inactive schedules disabled after 60 days.
 
 ## Capacity and launch diagnostics
 
-Each pass validates the network, instance inventory and 200 GB storage ceiling. Each batch resolves the latest compatible Ubuntu Minimal image once per missing shape. After a fresh image lookup, it rechecks the inventory before using the prepared requests and retry tokens. A changed plan cancels that pass. The capacity report is the last OCI call before the first launch. The planner sends eligible requests serially, without a fixed pause between slots. It stops trying a shape after a capacity error and ends the batch on throttling. Missing counts permit one attempt per available shape.
+Each pass validates the network, instance inventory and 200 GB storage ceiling. Each batch resolves the latest compatible Ubuntu Minimal image once per missing shape. After a fresh image lookup, it rechecks the inventory before using the prepared requests and retry tokens. A changed plan cancels that pass. The capacity report is the last OCI call before the first launch. The planner sends eligible requests serially, without a fixed pause between slots. It skips only the affected shape on either recognized host capacity error. A 429 stops all submissions and starts a shared cooldown. Missing counts permit one attempt per available shape.
 
 The job log and run summary show report time (UTC+8), ARM and AMD shape names, reported counts, and each launch result. The first timing measures time from the SDK returning the report until the call to the launch method. Later timings include time waiting on earlier requests. The second timing measures the duration of the launch call itself. Neither timing indicates the time taken to boot.
 
-Run the offline checks with `python -m unittest -v test_provision` on Python 3.12 with the OCI SDK installed.
+Run the offline checks with `python -m unittest -v` on Python 3.12 with the OCI SDK installed.
+
+### Read-only comparison and volume checks
+
+The live A1 request always uses 4 OCPUs and 24 GB. While A1 is missing, a separate read-only report after the live path samples 1/6, 2/12 and 3/18 OCPU/GB pairs. A successful submission takes priority over the comparison. Results are matched by CPU and memory. If the API cannot distinguish rows, the job switches to a rotating single-size observation. These results cannot select a launch size or trigger a launch.
+
+The planner reads each attached boot volume's configured and effective VPUs/GB during verification. A mismatch or missing value produces a workflow warning. It never changes or replaces that volume, and still delivers the normal ready notification.
+
+### One-time trial during the first production hour
+
+Production includes one bounded trial across all runners, with up to four extra launch attempts, at least 15 minutes apart. A complete report must show explicit host shortage for the selected missing shape and no normal launch opportunities. The first eligible poll can submit immediately. Candidates alternate between A1 and Micro when both are eligible. A probe uses the exact same prepared request, token, quota checks, receipt ledger and notifications as a normal submission. It can create a billable VM.
+
+A reservation is saved before each probe. An unfinished reservation, uncertain launch, permission failure or throttling pauses further probes. The time window never resets on a new job. After it closes, the usual report-based plan continues. Read-only checks never start or consume the trial.
 
 ## Timing and recovery
+
+A temporary failure reading GitHub's workflow state or initial receipt history gets bounded retries after 2 and 5 seconds. Without confirmation the planner skips the pass. A disabled workflow stops the job. HTTP 401, 403 and 404 from GitHub fail the batch.
+
+OCI rate limits pause production calls for 5, 10, 20, 40 and up to 80 minutes on consecutive throttles, or longer when Retry-After requires it. A successful pass after the cooldown resets the backoff. Trial progress and cooldown deadlines use non-secret poll/v1 commit statuses on the existing receipt revision. Keep this revision unchanged across deployments. Read-only checks honor existing cooldowns and never write status records.
 
 Each regular production job makes at most 60 passes with a target interval of 60 seconds. It uses a monotonic clock, never sends catch-up bursts and stops early once deployment and notifications are complete. A 61-minute batch budget reserves time for finishing the last pass. Read-only checks run one pass. The workflow checks its enabled state before each production attempt.
 

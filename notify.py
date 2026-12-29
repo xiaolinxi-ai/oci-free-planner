@@ -53,6 +53,8 @@ class Receipts:
                     description="Notification accepted" if state == "success" else "Sending notification")
         if context.startswith("launched/"):
             body["description"] = "Instance launch recorded"
+        elif context.startswith("poll/"):
+            body["description"] = "Polling control checkpoint"
         for delay in (0, 2, 5):
             if delay:
                 time.sleep(delay)
