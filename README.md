@@ -11,7 +11,7 @@ This plan targets a PAYG tenancy with a verified A1 monthly zero-price tier of 3
 
 The workflow only starts on a schedule or manual dispatch from the default branch. Manual runs default to read-only checks. A commissioning test verifies self-disablement while provisioning is disarmed. The planner never deletes resources or upgrades the account. The deployment depends on dedicated OCI compartment quotas, a restricted API identity, an existing subnet and SSH keys. No account identifiers, keys or generated inventories are committed here.
 
-It refuses unexpected resource usage, waits on in-progress launches and stops an individual pass when OCI throttles it. A capacity report is a snapshot, so allocation can still fail. GitHub may delay or skip scheduled events. Public repositories can have inactive schedules disabled after 60 days.
+It refuses unexpected resource usage, waits on in-progress launches and stops the current batch when OCI throttles it. A capacity report is a snapshot, so allocation can still fail. GitHub may delay or skip scheduled events. Public repositories can have inactive schedules disabled after 60 days.
 
 ## Capacity and launch diagnostics
 
@@ -23,7 +23,11 @@ Run the offline checks with `python -m unittest -v test_provision` on Python 3.1
 
 ## Timing and recovery
 
-Each regular production job makes at most 60 passes with a target interval of 60 seconds. It uses a monotonic clock, never sends catch-up bursts and stops early once deployment and notifications are complete. Read-only checks still run just once. The workflow checks its enabled state before each pass.
+Each regular production job makes at most 60 passes with a target interval of 60 seconds. It uses a monotonic clock, never sends catch-up bursts and stops early once deployment and notifications are complete. A 61-minute batch budget reserves time for finishing the last pass. Read-only checks run one pass. The workflow checks its enabled state before each production attempt.
+
+Temporary OCI read failures (including request timeouts, connection errors and HTTP 408, 500, 502, 503 and 504) allow at most two extra attempts per pass. Backoffs are 2 and 5 seconds, provided the next attempt can start before the next polling deadline. Each retry starts over with network and inventory checks. Capacity queries can be retried within the same minute after a failed request. A successful query sets the next 60-second interval. Public diagnostics only include the stage, error category, elapsed time and retry decision.
+
+If the attempts fail, the job warns and continues with the next pass. A batch with no completed pass reports failure. Launch and email outcomes can be ambiguous, so the planner waits for a fresh pass and checks inventory and receipts before sending again. Credentials, certificate errors, quota or safety violations and HTTP 429 never trigger fast retries.
 
 A ten-minute environment timer runs alongside the batch without occupying a runner during its wait. When its delay ends it checks that the workflow is still enabled and pre-queues one follow-up batch using the built-in GitHub token. The next batch waits for the current run to finish. Check the **reconcile** job for individual results while the workflow shows **Waiting**. Slow requests, throttling, queuing and runner startup can change the actual interval between checks. An hourly cron is a fallback.
 

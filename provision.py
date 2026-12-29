@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import oci
+from oci._vendor.requests import exceptions as http_errors
 from oci.core import models as m
 from notify import Receipts
 
@@ -20,6 +21,9 @@ MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
 POLL_SECONDS = 60
 BATCH_SIZE = 60
+RETRY_DELAYS = (2, 5)
+READ_STAGES = {"网络校验", "实例和磁盘清单", "镜像查询", "库存查询", "订阅查询"}
+BATCH_SECONDS = 61 * 60  # Leave time to finish the last pass before the 65-minute job limit.
 ARM_OCPUS = 4
 ARM_MEMORY_GB = 24
 
@@ -64,6 +68,36 @@ class Guard(Exception):
 def require(ok, why):
     if not ok:
         raise Guard(why)
+
+
+def transient_reason(exc):
+    """Return only fixed labels. OCI exception strings can contain signed request URLs."""
+    if isinstance(exc, oci.exceptions.ServiceError):
+        if exc.status in (408, 500, 502, 503, 504):
+            return f"HTTP {exc.status}"
+        return None
+    wrapped = isinstance(exc, oci.exceptions.RequestException)
+    if wrapped and exc.args:
+        # OCI 2.195.1 passes the underlying requests exception as its first argument.
+        if isinstance(exc.args[0], BaseException):
+            exc = exc.args[0]
+    if isinstance(exc, (http_errors.SSLError, http_errors.InvalidURL, http_errors.InvalidHeader,
+                        http_errors.InvalidSchema, http_errors.MissingSchema, http_errors.TooManyRedirects)):
+        return None
+    if isinstance(exc, http_errors.ConnectTimeout):
+        return "ConnectTimeout"
+    if isinstance(exc, http_errors.ReadTimeout):
+        return "ReadTimeout"
+    if isinstance(exc, (http_errors.Timeout, TimeoutError)):
+        return "Timeout"
+    if isinstance(exc, (http_errors.ConnectionError, ConnectionError)):
+        return "ConnectionError"
+    if isinstance(exc, http_errors.ChunkedEncodingError):
+        return "ChunkedEncodingError"
+    if wrapped or isinstance(exc, http_errors.RequestException):
+        return "RequestException"
+    return None
+
 
 def rows(method, **args):
     """Read every page or raise. Never interpret an API exception as an empty account."""
@@ -214,9 +248,11 @@ class Deployment:
         # A warm pass can finish preflight sooner than the previous one. Never
         # squeeze two reports together to catch up after a slow response.
         wait_until(self.report_not_before)
-        self.report_not_before = time.monotonic() + POLL_SECONDS
+        started = time.monotonic()
         data = self.compute.create_compute_capacity_report(request).data
         received_ns = time.monotonic_ns()
+        # A failed read can be retried. Space successful polls from the latest attempt.
+        self.report_not_before = started + POLL_SECONDS
         stamp = datetime.now(LOCAL_TIME).isoformat(timespec="milliseconds")
         log.add(f"收到 OCI 库存报告 {stamp}")
         result = {}
@@ -283,10 +319,13 @@ class Deployment:
 
     def run(self, create):
         self.ready = {}
+        self.stage = "网络校验"
         self.validate_network()
+        self.stage = "实例和磁盘清单"
         remaining = self.inventory()
         if remaining is None:
             return False
+        self.stage = "创建记录核对"
         if create and not self.ledger.verify(remaining):
             print("Previously accepted VM absent from inventory. Holding all launches.")
             return False
@@ -297,6 +336,7 @@ class Deployment:
         # payloads for every missing slot before taking the capacity snapshot.
         resolved = False
         prepared = {}
+        self.stage = "镜像查询"
         for spec in remaining:
             if spec.shape not in self.images:
                 self.images[spec.shape] = self.image(spec)
@@ -305,18 +345,21 @@ class Deployment:
             prepared[spec] = self.prepare(spec, self.images[spec.shape])
 
         # Recheck the entire plan after image lookup. A change invalidates this batch.
+        self.stage = "实例和磁盘清单"
         if resolved and self.inventory() != remaining:
             print("Inventory changed during preparation. Deferring launches.")
             return False
         log = RunLog()
         launched = []
         try:
+            self.stage = "库存查询"
             available, received_ns = self.capacity(remaining, log)
             if not create:
                 log.add("只读检查 · 未提交创建请求")
                 return False
             # No image lookup, inventory API, disk I/O or sleep in this path.
             # Each missing slot is submitted at most once, serially in plan order.
+            self.stage = "实例创建"
             for spec in remaining:
                 if available[spec.shape] <= 0:
                     continue
@@ -332,6 +375,7 @@ class Deployment:
             for spec in launched:
                 self.ledger.accept(spec)
         if launched:
+            self.stage = "启动后核验"
             time.sleep(10)
             return self.inventory() == []
         return False
@@ -339,15 +383,15 @@ class Deployment:
 
 def reconcile(deployment, mode):
     from notify import Mailer
-    try:
-        complete = deployment.run(mode == "apply")
-    finally:
-        if mode == "apply" and deployment.ready:
-            auth, options = deployment.mail_options
-            sent = Mailer(auth, **options).send(deployment.ready)
-        else:
-            sent = False
+    # A failed preflight must not replay notifications or mask the original error.
+    complete = deployment.run(mode == "apply")
+    sent = False
+    if mode == "apply" and deployment.ready:
+        deployment.stage = "邮件通知"
+        auth, options = deployment.mail_options
+        sent = Mailer(auth, **options).send(deployment.ready)
     if mode == "check":
+        deployment.stage = "订阅查询"
         auth, options = deployment.mail_options
         mailer = Mailer(auth, **options)
         active = mailer.active()
@@ -374,18 +418,50 @@ def workflow_active():
 
 def run_batch(deployment, mode, passes=BATCH_SIZE):
     if mode != "apply":
-        return reconcile(deployment, mode)
+        passes = 1
     deadline = time.monotonic()
+    cutoff = deadline + BATCH_SECONDS
+    completed_passes = 0
     for number in range(1, passes + 1):
+        if max(deadline, time.monotonic()) >= cutoff:
+            print("Batch time budget reached. Leaving remaining checks to the next run.")
+            break
         wait_until(deadline)
         deadline = time.monotonic() + POLL_SECONDS
-        if not workflow_active():
-            print("Workflow disabled. Ending this batch.")
-            return False
         print(f"第 {number}/{passes} 轮 · {datetime.now(LOCAL_TIME).isoformat(timespec='seconds')}",
               flush=True)
-        if reconcile(deployment, mode):
-            return True
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            if mode == "apply" and not workflow_active():
+                print("Workflow disabled. Ending this batch.")
+                return False
+            start = time.monotonic()
+            try:
+                complete = reconcile(deployment, mode)
+            except (http_errors.RequestException, oci.exceptions.ServiceError,
+                    TimeoutError, ConnectionError) as exc:
+                reason = transient_reason(exc)
+                if not reason:
+                    raise
+                stage = deployment.stage
+                now = time.monotonic()
+                info = f"{stage} · {reason} · 本次检查耗时 {now-start:.1f}s"
+                # Never blindly repeat a launch or a message with an unknown outcome.
+                # Every read retry starts with fresh network and inventory checks.
+                if stage in READ_STAGES and attempt < len(RETRY_DELAYS):
+                    delay = RETRY_DELAYS[attempt]
+                    if now + delay < min(deadline, cutoff):
+                        print(f"{info} · {delay} 秒后重试 {attempt+1}/{len(RETRY_DELAYS)}", flush=True)
+                        time.sleep(delay)
+                        continue
+                print(f"::warning::{info} · 本轮未完成，后续重新核验", flush=True)
+                break
+            if attempt:
+                print("重试成功，继续正常检查。", flush=True)
+            completed_passes += 1
+            if complete:
+                return True
+            break
+    require(completed_passes, "No pass completed. Check the retry warnings.")
     return False
 
 
