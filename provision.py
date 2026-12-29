@@ -5,14 +5,40 @@ import hashlib
 import ipaddress
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import oci
 from oci.core import models as m
 
 REGION = "ap-singapore-2"
+LOCAL_TIME = timezone(timedelta(hours=8))
 ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
+LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
+
+
+class RunLog:
+    """Only publish allowlisted labels, typed counts, timings and fixed status text."""
+    def __init__(self):
+        self.lines = []
+
+    def add(self, line):
+        self.lines.append(line)
+
+    def flush(self):
+        # Defer all log I/O until launches are submitted, including on exceptions.
+        for line in self.lines:
+            print(line, flush=True)
+        summary = os.getenv("GITHUB_STEP_SUMMARY")
+        if summary and self.lines:
+            try:
+                with Path(summary).open("a", encoding="utf-8") as out:
+                    out.write("### 新加坡西区库存与创建结果\n\n")
+                    out.writelines(f"- {line}\n" for line in self.lines)
+            except OSError:
+                print("Step summary unavailable. See the job log.")
+
 
 @dataclass(frozen=True)
 class Spec:
@@ -141,7 +167,7 @@ class Deployment:
         print(f"Verified {len(vms)}/3 running with expected disk and public IPv4.")
         return remaining
 
-    def capacity(self, remaining):
+    def capacity(self, remaining, log):
         wanted = {s.shape for s in remaining}
         query = [m.CreateCapacityReportShapeAvailabilityDetails(
             instance_shape=sh, instance_shape_config=(
@@ -149,13 +175,23 @@ class Deployment:
             for sh in sorted(wanted)]
         data = self.compute.create_compute_capacity_report(m.CreateComputeCapacityReportDetails(
             compartment_id=self.dest, availability_domain=self.ad, shape_availabilities=query)).data
+        received_ns = time.monotonic_ns()
+        stamp = datetime.now(LOCAL_TIME).isoformat(timespec="milliseconds")
+        log.add(f"收到 OCI 库存报告 {stamp}")
         result = {}
         for row in data.shape_availabilities:
-            require(row.instance_shape in wanted and row.availability_status in ("AVAILABLE", "OUT_OF_HOST_CAPACITY"),
+            shape, status, count = row.instance_shape, row.availability_status, row.available_count
+            require(shape in wanted and shape not in result, "Unexpected capacity shape")
+            require(status in ("AVAILABLE", "OUT_OF_HOST_CAPACITY", "HARDWARE_NOT_SUPPORTED"),
                     "Unsupported capacity response")
-            result[row.instance_shape] = (2 if row.available_count is None else row.available_count) if row.availability_status == "AVAILABLE" else 0
+            require(count is None or (type(count) is int and count >= 0), "Invalid capacity count")
+            # An unspecified count permits only one attempt for an available shape.
+            result[shape] = (1 if count is None else count) if status == "AVAILABLE" else 0
+            availability = "有余量" if result[shape] else "不可用"
+            reported = "未提供" if count is None else count
+            log.add(f"{LABEL[shape]} · {availability} · {status} · OCI 报告数量 {reported}")
         require(set(result) == wanted, "Incomplete capacity report")
-        return result
+        return result, received_ns
 
     def image(self, spec):
         prefix = "Canonical-Ubuntu-24.04-Minimal-" + ("aarch64-" if spec.shape == ARM else "")
@@ -168,7 +204,7 @@ class Deployment:
         require(good, "Official compatible Ubuntu Minimal image not found")
         return max(good, key=lambda i:i.time_created).id
 
-    def launch(self, spec, image):
+    def prepare(self, spec, image):
         cfg = m.LaunchInstanceShapeConfigDetails(ocpus=2, memory_in_gbs=12) if spec.shape == ARM else None
         details = m.LaunchInstanceDetails(
             availability_domain=self.ad, compartment_id=self.dest, display_name=spec.name,
@@ -178,7 +214,30 @@ class Deployment:
             create_vnic_details=m.CreateVnicDetails(subnet_id=self.subnet, assign_public_ip=True))
         # Reuse a per-slot retry token across runs for ambiguous responses.
         retry = hashlib.sha256((self.dest + spec.name + image + key(spec)).encode()).hexdigest()
-        self.compute.launch_instance(details, opc_retry_token=retry)
+        return details, retry
+
+    def launch(self, spec, prepared, received_ns, log):
+        details, retry = prepared
+        outcome = "请求未确认"
+        started_ns = time.monotonic_ns()
+        try:
+            self.compute.launch_instance(details, opc_retry_token=retry)
+            outcome = "请求已受理，等待启动验证"
+            return True
+        except oci.exceptions.ServiceError as ex:
+            if ex.status == 429:
+                outcome = "OCI 限流"
+                raise
+            if "out of host capacity" in (ex.message or "").lower():
+                outcome = "创建时主机容量不足 (OUT_OF_HOST_CAPACITY)"
+                return False
+            outcome = "OCI 拒绝请求"
+            raise
+        finally:
+            elapsed = (time.monotonic_ns() - started_ns) / 1e6
+            delay = (started_ns - received_ns) / 1e6
+            log.add(f"{LABEL[spec.shape]} · {spec.name} · {outcome} · "
+                    f"收到报告至调用 SDK {delay:.3f} ms · SDK 请求耗时 {elapsed:.1f} ms")
 
     def run(self, create):
         self.validate_network()
@@ -187,37 +246,45 @@ class Deployment:
             return False
         if not remaining:
             return True
-        available = self.capacity(remaining)
-        print("Capacity available for", sum(n > 0 for n in available.values()), "requested shape types.")
-        if not create:
-            for shape in sorted(available):
-                self.image(next(s for s in remaining if s.shape == shape))
-            print("Read-only validation complete.")
-            return False
-        launched = False
+
+        # Resolve each platform image once. Prepare independent, idempotent
+        # payloads for every missing slot before taking the capacity snapshot.
+        images = {}
+        prepared = {}
         for spec in remaining:
-            if available[spec.shape] <= 0:
-                continue
-            if launched:
-                time.sleep(60)
-            img = self.image(spec)
-            latest = self.inventory()
-            if latest is None or spec not in latest:
-                break
-            try:
-                self.launch(spec, img)
-                print("Provisioning request accepted.")
-                available[spec.shape] -= 1
-                launched = True
-            except oci.exceptions.ServiceError as ex:
-                if "out of host capacity" not in (ex.message or "").lower():
-                    raise
-                print("Capacity changed. Waiting for next scheduled run.")
-                available[spec.shape] = 0
+            if spec.shape not in images:
+                images[spec.shape] = self.image(spec)
+                print(f"镜像已就绪 · {LABEL[spec.shape]} · Ubuntu 24.04 Minimal", flush=True)
+            prepared[spec] = self.prepare(spec, images[spec.shape])
+
+        # Recheck the entire plan after image lookup. A change invalidates this batch.
+        if self.inventory() != remaining:
+            print("Inventory changed during preparation. Deferring launches.")
+            return False
+        log = RunLog()
+        launched = False
+        try:
+            available, received_ns = self.capacity(remaining, log)
+            if not create:
+                log.add("只读检查 · 未提交创建请求")
+                return False
+            # No image lookup, inventory API, disk I/O or sleep in this path.
+            # Each missing slot is submitted at most once, serially in plan order.
+            for spec in remaining:
+                if available[spec.shape] <= 0:
+                    continue
+                if self.launch(spec, prepared[spec], received_ns, log):
+                    available[spec.shape] -= 1
+                    launched = True
+                else:
+                    available[spec.shape] = 0
+        finally:
+            log.flush()
         if launched:
             time.sleep(10)
             return self.inventory() == []
         return False
+
 
 def reconcile(deployment, mode):
     from notify import Mailer

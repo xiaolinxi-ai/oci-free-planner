@@ -11,6 +11,14 @@ The workflow only starts on a schedule or manual dispatch from the default branc
 
 It refuses unexpected resource usage, waits on in-progress launches and stops an individual pass when OCI throttles it. A capacity report is a snapshot, so allocation can still fail. GitHub may delay or skip scheduled events. Public repositories can have inactive schedules disabled after 60 days.
 
+## Capacity and launch diagnostics
+
+Each pass resolves the latest compatible Ubuntu Minimal image once per missing shape, prepares each slot's request and retry token, then rechecks the inventory and the 200 GB storage ceiling. A changed plan cancels the batch. The capacity report is the last OCI call before the first launch. The planner sends eligible requests serially, without a fixed pause between slots. It stops trying a shape after a capacity error and ends the pass on throttling. Missing counts permit one attempt per available shape.
+
+The job log and run summary show report time (UTC+8), ARM and AMD shape names, reported counts, and each launch result. The first timing measures time from the SDK returning the report until the call to the launch method. Later timings include time waiting on earlier requests. The second timing measures the duration of the launch call itself. Neither timing indicates the time taken to boot.
+
+Run the offline checks with `python -m unittest -v test_provision` on Python 3.12 with the OCI SDK installed.
+
 ## Timing and recovery
 
 The capacity check runs alongside a ten-minute GitHub environment wait timer. The waiting job uses no runner during the delay and has no OCI credentials. When the delay ends it checks that the workflow is still enabled, then queues one follow-up using the built-in GitHub token. Check the **reconcile** job for the latest result while the workflow is waiting. Queuing and runner startup can add time to the interval. The original cron is a fallback.
