@@ -1,0 +1,83 @@
+name: OCI free instance plan
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run mode
+        required: true
+        type: choice
+        default: check
+        options: [check, apply, setup-test]
+
+permissions: {}
+concurrency:
+  group: oci-fixed-plan
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: >-
+      github.repository_id == vars.ALLOWED_REPOSITORY_ID &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.visibility == 'public' &&
+      (github.event_name == 'workflow_dispatch' || vars.PROVISIONING_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    outputs:
+      complete: ${{ steps.plan.outputs.complete }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install verified OCI SDK
+        run: python -m pip install --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r requirements.txt
+      - name: Check account limits and capacity
+        id: plan
+        env:
+          MODE: ${{ vars.PROVISIONING_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.mode == 'apply') && 'apply' || 'check' }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_SIGNING_KEY: ${{ secrets.OCI_SIGNING_KEY }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT }}
+          OCI_SUBNET: ${{ secrets.OCI_SUBNET }}
+          OCI_SECURITY_LIST: ${{ secrets.OCI_SECURITY_LIST }}
+          OCI_AD: ${{ secrets.OCI_AD }}
+          SSH_ARM: ${{ secrets.SSH_ARM }}
+          SSH_AMD1: ${{ secrets.SSH_AMD1 }}
+          SSH_AMD2: ${{ secrets.SSH_AMD2 }}
+        run: python provision.py
+
+  stop:
+    name: Disable this schedule
+    needs: reconcile
+    if: >-
+      needs.reconcile.outputs.complete == 'true' ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'setup-test' && vars.PROVISIONING_ENABLED == 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Disable workflow and confirm its state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          api="repos/$GITHUB_REPOSITORY/actions/workflows/provision.yml"
+          gh api --method PUT "$api/disable"
+          for attempt in 1 2 3; do
+            if [ "$(gh api "$api" --jq .state)" = disabled_manually ]; then
+              echo 'Workflow disabled and verified.'
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
