@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 8
     permissions:
       contents: read
+      statuses: write
     outputs:
       complete: ${{ steps.plan.outputs.complete }}
     steps:
@@ -54,6 +55,11 @@ jobs:
           SSH_ARM: ${{ secrets.SSH_ARM }}
           SSH_AMD1: ${{ secrets.SSH_AMD1 }}
           SSH_AMD2: ${{ secrets.SSH_AMD2 }}
+          OCI_NOTICE_TOPIC: ${{ secrets.OCI_NOTICE_TOPIC }}
+          OCI_NOTICE_ENDPOINT: ${{ secrets.OCI_NOTICE_ENDPOINT }}
+          OCI_NOTICE_SUBSCRIPTION: ${{ secrets.OCI_NOTICE_SUBSCRIPTION }}
+          NOTICE_REVISION: ${{ vars.NOTICE_REVISION }}
+          GH_TOKEN: ${{ github.token }}
         run: python provision.py
 
   stop:

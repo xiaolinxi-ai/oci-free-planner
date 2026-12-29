@@ -66,6 +66,8 @@ class Deployment:
         auth = dict(tenancy=self.root, user=secret("OCI_USER"), region=REGION,
                     fingerprint=secret("OCI_FINGERPRINT"), key_content=secret("OCI_SIGNING_KEY"))
         kw = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(6, 22))
+        self.mail_options = auth, kw
+        self.ready = {}
         self.compute = oci.core.ComputeClient(auth, **kw)
         self.block = oci.core.BlockstorageClient(auth, **kw)
         self.net = oci.core.VirtualNetworkClient(auth, **kw)
@@ -84,6 +86,7 @@ class Deployment:
 
     def inventory(self):
         # No changes outside this deployment. Refuse to guess what else is consuming Free Tier.
+        self.ready = {}
         children = rows(self.iam.list_compartments, compartment_id=self.root,
                         compartment_id_in_subtree=True, access_level="ANY")
         require({c.id for c in children} == {self.dest} - {self.root}, "Compartment layout changed")
@@ -97,7 +100,11 @@ class Deployment:
                 if spec.shape == ARM:
                     require(vm.shape_config.ocpus == 2 and vm.shape_config.memory_in_gbs == 12, "A1 size drift")
                 require(vm.lifecycle_state in ("RUNNING", "PROVISIONING", "STARTING"), "Check stopped or failed instance")
-                require((vm.metadata or {}).get("ssh_authorized_keys", "").split()[:2] == key(spec).split()[:2], "SSH key drift")
+                metadata = vm.metadata or {}
+                if vm.lifecycle_state == "RUNNING" and not metadata.get("ssh_authorized_keys"):
+                    metadata = self.compute.get_instance(vm.id).data.metadata or {}
+                if vm.lifecycle_state == "RUNNING":
+                    require(metadata.get("ssh_authorized_keys", "").split()[:2] == key(spec).split()[:2], "SSH key drift")
                 vms[n] = vm
             require(not rows(self.block.list_volumes, compartment_id=comp), "Extra block storage")
             for d in rows(self.block.list_boot_volumes, availability_domain=self.ad, compartment_id=comp):
@@ -107,25 +114,30 @@ class Deployment:
         remaining = [s for s in PLAN if s.name not in vms]
         require(sum(disks.values()) + sum(s.gb for s in remaining) <= 200, "200 GB limit exceeded")
         require(len(disks) <= len(vms), "Orphaned boot volume")
-        if not all(vm.lifecycle_state == "RUNNING" for vm in vms.values()) or len(vms) != len(disks):
-            print("Waiting for provisioning to settle.")
-            return None
-        if vms:
+        ready = {}
+        if any(vm.lifecycle_state == "RUNNING" for vm in vms.values()):
             attached = rows(self.compute.list_boot_volume_attachments, compartment_id=self.dest, availability_domain=self.ad)
             nics = rows(self.compute.list_vnic_attachments, compartment_id=self.dest)
             addresses = set()
             for name, vm in vms.items():
+                if vm.lifecycle_state != "RUNNING":
+                    continue
                 boots = [x.boot_volume_id for x in attached if x.instance_id == vm.id and x.lifecycle_state == "ATTACHED"]
                 links = [x.vnic_id for x in nics if x.instance_id == vm.id and x.lifecycle_state == "ATTACHED"]
-                if not boots or not links:
-                    return None
+                if not boots or not links or boots[0] not in disks:
+                    continue
                 require(len(boots) == len(links) == 1 and disks.get(boots[0]) == BY_NAME[name].gb, "Attachment or disk drift")
                 nic = self.net.get_vnic(links[0]).data
                 require(nic.subnet_id == self.subnet and nic.is_primary, "Wrong network")
                 if not nic.public_ip:
-                    return None
+                    continue
                 addresses.add(nic.public_ip)
-            require(len(addresses) == len(vms), "Expected distinct public IPs")
+                ready[vm.id] = (name, nic.public_ip)
+            require(len(addresses) == len(ready), "Expected distinct public IPs")
+        self.ready = ready
+        if len(ready) < len(vms) or len(vms) != len(disks):
+            print("Waiting for provisioning to settle.")
+            return None
         print(f"Verified {len(vms)}/3 running with expected disk and public IPv4.")
         return remaining
 
@@ -207,10 +219,29 @@ class Deployment:
             return self.inventory() == []
         return False
 
+def reconcile(deployment, mode):
+    from notify import Mailer
+    try:
+        complete = deployment.run(mode == "apply")
+    finally:
+        if mode == "apply" and deployment.ready:
+            auth, options = deployment.mail_options
+            sent = Mailer(auth, **options).send(deployment.ready)
+        else:
+            sent = False
+    if mode == "check":
+        auth, options = deployment.mail_options
+        mailer = Mailer(auth, **options)
+        active = mailer.active()
+        mailer.receipts.delivered()
+        print("Email subscription:", "active" if active else "pending confirmation")
+    return complete and sent and len(deployment.ready) == len(PLAN)
+
+
 if __name__ == "__main__":
     try:
         mode = os.environ.get("MODE", "check")
-        completed = Deployment().run(mode == "apply")
+        completed = reconcile(Deployment(), mode)
         if completed and mode == "apply":
             with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
                 out.write("complete=true\n")

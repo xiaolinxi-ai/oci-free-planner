@@ -1,6 +1,6 @@
 # OCI free instance plan
 
-A small infrastructure deployment for Singapore West. It checks capacity every ten minutes and disables its workflow once all three Ubuntu 24.04 Minimal VMs are running with their expected boot disks and distinct public IPv4 addresses.
+A small infrastructure deployment for Singapore West. It checks capacity every ten minutes and disables its workflow once all three Ubuntu 24.04 Minimal VMs are running with their expected boot disks and distinct public IPv4 addresses, and OCI has accepted their notifications.
 
 | Shape | Quantity | Configuration | Boot disk per VM |
 | --- | ---: | --- | ---: |
@@ -10,3 +10,9 @@ A small infrastructure deployment for Singapore West. It checks capacity every t
 The workflow only starts on a schedule or manual dispatch from the default branch. Manual runs default to read-only checks. A commissioning test verifies self-disablement while provisioning is disarmed. The planner never deletes resources or upgrades the account. The deployment depends on dedicated OCI compartment quotas, a restricted API identity, an existing subnet and SSH keys. No account identifiers, keys or generated inventories are committed here.
 
 It refuses unexpected resource usage, waits on in-progress launches and stops an individual pass when OCI throttles it. A capacity report is a snapshot, so allocation can still fail. GitHub may delay or skip scheduled events. Public repositories can have inactive schedules disabled after 60 days.
+
+## Email notifications
+
+Each verified instance gets a separate OCI Notifications email with its name and public IPv4 address. Only a single matching, confirmed email subscription is accepted. Pending confirmation does not block provisioning. The next run checks again and sends outstanding notifications for ready instances.
+
+An opaque commit status on a fixed revision records each accepted message across runs. The status contains no IP address, email address or resource identifier. Acceptance by OCI does not guarantee inbox delivery. A crash between publication and recording a receipt can result in a duplicate. The workflow does not need mailbox access.
