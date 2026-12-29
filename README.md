@@ -11,6 +11,12 @@ The workflow only starts on a schedule or manual dispatch from the default branc
 
 It refuses unexpected resource usage, waits on in-progress launches and stops an individual pass when OCI throttles it. A capacity report is a snapshot, so allocation can still fail. GitHub may delay or skip scheduled events. Public repositories can have inactive schedules disabled after 60 days.
 
+## Timing and recovery
+
+The capacity check runs alongside a ten-minute GitHub environment wait timer. The waiting job uses no runner during the delay and has no OCI credentials. When the delay ends it checks that the workflow is still enabled, then queues one follow-up using the built-in GitHub token. Check the **reconcile** job for the latest result while the workflow is waiting. Queuing and runner startup can add time to the interval. The original cron is a fallback.
+
+The production concurrency group permits one active run and one pending run. Manual **check** is read-only. Use **resume** to restart a stopped timer without immediately submitting a launch, or **apply** to check and start retries now. Disable the workflow to stop new runs. The timer refuses rapid retries if the environment delay is removed.
+
 ## Email notifications
 
 Each verified instance gets a separate OCI Notifications email with its name and public IPv4 address. Only a single matching, confirmed email subscription is accepted. Pending confirmation does not block provisioning. The next run checks again and sends outstanding notifications for ready instances.

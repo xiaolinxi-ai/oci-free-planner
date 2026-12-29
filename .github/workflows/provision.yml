@@ -1,4 +1,5 @@
 name: OCI free instance plan
+run-name: ${{ github.event_name == 'schedule' && 'Scheduled capacity check' || (github.actor == 'github-actions[bot]' && 'Automatic capacity check' || format('Instance plan / {0}', inputs.mode)) }}
 on:
   schedule:
     - cron: '3,13,23,33,43,53 * * * *'
@@ -9,11 +10,11 @@ on:
         required: true
         type: choice
         default: check
-        options: [check, apply, setup-test]
+        options: [check, apply, resume, setup-test]
 
 permissions: {}
 concurrency:
-  group: oci-fixed-plan
+  group: ${{ inputs.mode == 'check' && 'oci-read-only' || 'oci-fixed-plan' }}
   cancel-in-progress: false
 
 jobs:
@@ -22,6 +23,7 @@ jobs:
       github.repository_id == vars.ALLOWED_REPOSITORY_ID &&
       github.ref == 'refs/heads/main' &&
       github.event.repository.visibility == 'public' &&
+      inputs.mode != 'resume' &&
       (github.event_name == 'workflow_dispatch' || vars.PROVISIONING_ENABLED == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 8
@@ -88,3 +90,42 @@ jobs:
             sleep 3
           done
           exit 1
+
+  retry:
+    name: Wait 10 minutes and queue the next check
+    if: >-
+      github.repository_id == vars.ALLOWED_REPOSITORY_ID &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.visibility == 'public' &&
+      vars.PROVISIONING_ENABLED == 'true' &&
+      (github.event_name == 'schedule' || inputs.mode == 'apply' || inputs.mode == 'resume')
+    environment:
+      name: oci-retry-delay
+      deployment: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Queue one successor only while this deployment is enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GITHUB_REPOSITORY/actions"
+          api="$base/workflows/provision.yml"
+          start=$(gh api "$base/runs/$GITHUB_RUN_ID" --jq .created_at)
+          age=$(( $(date -u +%s) - $(date -ud "$start" +%s) ))
+          if (( age < 590 )); then
+            echo "Delay guard failed. Refusing to queue an early retry."
+            exit 1
+          fi
+          if [[ "$(gh api "$api" --jq .state)" != active ]]; then
+            echo "Plan disabled. No retry."
+            exit 0
+          fi
+          # Concurrency serializes checks, including any late cron events.
+          gh api --method POST "$api/dispatches" --input - <<'JSON'
+          {"ref":"main","inputs":{"mode":"apply"}}
+          JSON
+          echo "Queued one capacity check."
