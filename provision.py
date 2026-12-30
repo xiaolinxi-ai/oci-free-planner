@@ -16,6 +16,7 @@ import oci
 from oci._vendor.requests import exceptions as http_errors
 from oci.core import models as m
 from notify import Receipts
+import recovery
 from controls import Controls, retry_after
 from attempts import Journal, Slot, UncertainLaunch, fingerprint
 
@@ -212,6 +213,7 @@ class Deployment:
         self.control_receipts = self.ledger.receipts
         self.monitor_sizes = True
         self.compute = oci.core.ComputeClient(auth, **kw)
+        self.work = oci.work_requests.WorkRequestClient(auth, **kw)
         self.block = oci.core.BlockstorageClient(auth, **kw)
         self.net = oci.core.VirtualNetworkClient(auth, **kw)
         self.iam = oci.identity.IdentityClient(auth, **kw)
@@ -657,6 +659,9 @@ class TrialDeployment(Deployment):
 def reconcile(deployment, mode):
     from notify import Mailer
     # A failed preflight must not replay notifications or mask the original error.
+    if mode == "check" and hasattr(deployment, "work"):
+        recovery.diagnose(deployment.work, deployment.dest)
+        recovery.diagnose(deployment.work, deployment.trial.dest)
     complete = deployment.run(mode == "apply")
     sent = False
     if mode == "apply" and deployment.ready:
