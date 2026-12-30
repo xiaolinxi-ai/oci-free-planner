@@ -1,4 +1,4 @@
-"""Durable per-slot launch state. Only a definitive capacity rejection advances a slot."""
+"""Durable per-slot launch state. Only definitive capacity rejection or failed provisioning advances a slot."""
 from dataclasses import dataclass
 from hashlib import sha256
 import json
