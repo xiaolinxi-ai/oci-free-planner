@@ -107,7 +107,7 @@ class BatchRecovery(unittest.TestCase):
         self.assertNotEqual(one.kwargs, two.kwargs)
         self.assertEqual(two.args[0].fault_domain, "FAULT-DOMAIN-1")
         self.assertEqual(two.args[0].shape_config.ocpus, 4)
-        self.assertEqual(two.args[0].source_details.boot_volume_vpus_per_gb, 120)
+        self.assertEqual(two.args[0].source_details.boot_volume_vpus_per_gb, 10)
         self.assertNotIn("secret", str(self.base.saved) + self.base.output.getvalue())
         self.restart()
         self.base.simulate_batch(2)

@@ -104,7 +104,7 @@ class PlacementTests(unittest.TestCase):
             r=c.args[0]
             self.assertEqual((r.shape_config.ocpus,r.shape_config.memory_in_gbs,
                               r.source_details.boot_volume_size_in_gbs,
-                              r.source_details.boot_volume_vpus_per_gb), (4,24,100,120))
+                              r.source_details.boot_volume_vpus_per_gb), (4,24,100,10))
 
     def test_timeout_pins_token_and_placement_across_runners(self):
         self.submit.side_effect = [self.empty,TimeoutError(),self.empty,None]

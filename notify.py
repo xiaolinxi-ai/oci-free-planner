@@ -57,7 +57,7 @@ class Receipts:
                     description="Notification accepted" if state == "success" else "Sending notification")
         if context.startswith("launched/"):
             body["description"] = "Instance launch recorded"
-        elif context.startswith(("poll/", "attempt/v2/", "vm/v3/")):
+        elif context.startswith(("poll/", "attempt/v2/", "vm/v3/", "boot/v1/")):
             body["description"] = "Polling control checkpoint"
         for delay in (0, 2, 5):
             if delay:
@@ -95,14 +95,14 @@ class Mailer:
         ensure(sub.lifecycle_state in ("PENDING", "ACTIVE"))
         return sub.lifecycle_state == "ACTIVE"
 
-    def send(self, ready):
+    def send(self, ready, *, upgrade_warning=False):
         if not ready:
             return True
         done = self.receipts.delivered()
         for instance_id, (name, address) in ready.items():
             # Nothing about the instance or recipient goes into the commit status.
             marker = hashlib.sha256(f"{self.subscription}/{instance_id}".encode()).hexdigest()[:32]
-            context = "notify/" + marker
+            context = ("notify-disk/" if upgrade_warning else "notify/") + marker
             if context in done:
                 continue
             ip = ipaddress.IPv4Address(address)
@@ -115,6 +115,12 @@ class Mailer:
             message = oci.ons.models.MessageDetails(
                 title=f"OCI instance ready - {name}",
                 body=f"你的甲骨文云实例已启动。\n\n实例名称：{name}\n公网 IPv4：{ip}\n区域：新加坡西区\n状态：RUNNING\n")
+            if upgrade_warning:
+                message = oci.ons.models.MessageDetails(
+                    title=f"OCI boot performance pending - {name}",
+                    body=f"实例名称：{name}\n公网 IPv4：{ip}\n区域：新加坡西区\n"
+                         "启动盘升至 120 VPU/GB 时未能确认结果。实例已保留，脚本会自动复查原盘。"
+                         "同一实例的升档异常仅提醒一次。")
             reply = self.ons.publish_message(self.topic, message, message_type="RAW_TEXT")
             ensure(reply.data.message_id)
             self.receipts.save(context, "success")

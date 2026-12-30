@@ -16,6 +16,7 @@ import oci
 from oci._vendor.requests import exceptions as http_errors
 from oci.core import models as m
 from notify import Receipts
+import boot
 import recovery
 from controls import Controls, retry_after
 from attempts import Journal, Slot, UncertainLaunch, fingerprint
@@ -32,7 +33,6 @@ READ_STAGES = {"网络校验", "实例和磁盘清单", "镜像查询", "库存�
 BATCH_SECONDS = 61 * 60  # Leave time to finish the last pass before the 65-minute job limit.
 ARM_OCPUS = 4
 ARM_MEMORY_GB = 24
-BOOT_VPUS_PER_GB = 120  # Ultra High Performance on every new boot volume, potentially billable.
 OBSERVE_ONLY = ((1, 6), (2, 12), (3, 18))
 NO_HOST = "OUT_OF_HOST_CAPACITY"
 CAPACITY_STATES = ("AVAILABLE", NO_HOST, "HARDWARE_NOT_SUPPORTED")
@@ -267,6 +267,7 @@ class Deployment:
     def inventory(self):
         # No changes outside this deployment. Refuse to guess what else is consuming Free Tier.
         self.ready = {}
+        self.boot_disks = {}
         vms, disks, volumes = {}, {}, {}
         self.tombstones = {}
         self.terminal_vms = []
@@ -297,7 +298,8 @@ class Deployment:
                     watch = self.ledger.watches[spec]
                     require(not watch.pending or watch.pending.instance == recovery.digest(vm.id),
                             "Instance identity changed")
-                require(vm.shape == spec.shape and vm.availability_domain == self.ad, "Shape or AD drift")
+                require(vm.compartment_id == self.dest and vm.shape == spec.shape
+                        and vm.availability_domain == self.ad, "Shape or location drift")
                 if spec.shape == ARM:
                     require(vm.shape_config.ocpus == self.cpu and vm.shape_config.memory_in_gbs == self.ram, "A1 size drift")
                 require(vm.lifecycle_state in ("RUNNING", "PROVISIONING", "STARTING"), "Check stopped or failed instance")
@@ -334,13 +336,18 @@ class Deployment:
                 if not boots or not links or boots[0] not in disks:
                     continue
                 require(len(boots) == len(links) == 1 and disks.get(boots[0]) == self.by_name[name].gb, "Attachment or disk drift")
-                self.check_performance(name, volumes[boots[0]])
+                require(boots[0] not in {d.id for d in self.boot_disks.values()}, "Shared boot disk")
+                disk = volumes[boots[0]]
+                require(disk.compartment_id == self.dest and disk.availability_domain == self.ad,
+                        "Unexpected boot volume location")
                 nic = self.net.get_vnic(links[0]).data
                 require(nic.subnet_id == self.subnet and nic.is_primary, "Wrong network")
                 if not nic.public_ip:
                     continue
                 addresses.add(nic.public_ip)
                 ready[vm.id] = (name, nic.public_ip)
+                self.boot_disks[vm.id] = disk
+                self.check_performance(name, disk)
             require(len(addresses) == len(ready), "Expected distinct public IPs")
         self.ready = ready
         if len(ready) < len(vms) or len(vms) != len(disks):
@@ -350,17 +357,18 @@ class Deployment:
         return remaining
 
     def check_performance(self, name, disk):
-        # Read actual volume settings, never resize or replace a running instance.
-        if getattr(disk, "vpus_per_gb", None) is None:
+        # Inventory is read only, including in check mode.
+        if getattr(disk, "vpus_per_gb", None) is None and not hasattr(self, "upgrades"):
+            # In apply mode Upgrades does the fallback GET with its own retry budget.
             disk = self.block.get_boot_volume(disk.id).data
-        configured = getattr(disk, "vpus_per_gb", None)
-        tuned = getattr(disk, "auto_tuned_vpus_per_gb", None)
-        effective = tuned if tuned is not None else configured
+        configured, effective = boot.performance(disk)
         def show(v):
             return str(v) if type(v) is int else "未提供"
         status = f"{name} · 启动盘 VPU/GB · 配置 {show(configured)} · 当前 {show(effective)}"
-        if configured != BOOT_VPUS_PER_GB or effective != BOOT_VPUS_PER_GB:
-            print(f"::warning::{status} · 未核实为 {BOOT_VPUS_PER_GB}，请检查原卷，不自动修改或重建。")
+        if configured == boot.INITIAL:
+            print(status + " · 等待原盘升档")
+        elif (configured, effective) != (boot.TARGET, boot.TARGET):
+            print(f"::warning::{status} · 原盘性能待核实。")
         else:
             print(status)
 
@@ -468,7 +476,7 @@ class Deployment:
             fault_domain=self.slot(spec).domain,
             shape=spec.shape, shape_config=cfg, metadata={"ssh_authorized_keys":key(spec)},
             source_details=m.InstanceSourceViaImageDetails(source_type="image", image_id=image,
-                            boot_volume_size_in_gbs=spec.gb, boot_volume_vpus_per_gb=BOOT_VPUS_PER_GB),
+                            boot_volume_size_in_gbs=spec.gb, boot_volume_vpus_per_gb=boot.INITIAL),
             create_vnic_details=m.CreateVnicDetails(subnet_id=self.subnet, assign_public_ip=True))
         # An image refresh must not give an ambiguous launch a second identity.
         size = f"{self.cpu}/{self.ram}" if cfg else "micro"
@@ -581,6 +589,22 @@ class Deployment:
 
     def run(self, create):
         self.ready = {}
+        self.boot_disks = {}
+        complete = self.poll(create)
+        if create and self.ready:
+            # This also covers partial inventory and the immediate post-launch read.
+            # Lock all verified VMs before attempting any notification or disk update.
+            self.stage = "启动确认"
+            for instance_id, (name, _) in self.ready.items():
+                spec = self.by_name[name]
+                watch = self.ledger.watches[spec]
+                require(not watch.pending or watch.pending.instance == recovery.digest(instance_id),
+                        "Running instance mismatch")
+                watch.running(self.ledger.receipts)
+                self.ledger.known.add(spec)
+        return complete
+
+    def poll(self, create):
         self.stage = "网络校验"
         self.validate_network()
         self.stage = "实例和磁盘清单"
@@ -710,21 +734,41 @@ class TrialDeployment(Deployment):
         self.monitor_sizes = False
 
 
+def finish_ready(owner, deployment):
+    from notify import Mailer
+    if not deployment.ready:
+        return False
+    require(deployment.boot_disks.keys() == deployment.ready.keys(), "Ready boot volumes missing")
+    deployment.stage = "邮件通知"
+    auth, options = owner.mail_options
+    sent = deployment.ready == getattr(deployment, "notified", None)
+    if not sent:
+        sent = Mailer(auth, **options).send(deployment.ready)
+        if sent:
+            deployment.notified = deployment.ready.copy()
+    upgrades = getattr(deployment, "upgrades", None)
+    require(upgrades is not None, "Boot upgrade tracker unavailable")
+    deployment.stage = "启动盘升档"
+    verified = True
+    for instance_id, (name, _) in deployment.ready.items():
+        disk = deployment.boot_disks[instance_id]
+        if not upgrades.check(deployment, deployment.by_name[name], instance_id, disk):
+            verified = False
+    warnings = {i: vm for i, vm in deployment.ready.items() if i in upgrades.alerts}
+    if warnings:
+        deployment.stage = "升档异常通知"
+        if Mailer(auth, **options).send(warnings, upgrade_warning=True):
+            upgrades.alerts.difference_update(warnings)
+        else:
+            sent = False
+    return verified and sent
+
+
 def reconcile(deployment, mode):
     from notify import Mailer
-    # A failed preflight must not replay notifications or mask the original error.
-    complete = deployment.run(mode == "apply")
-    sent = False
-    if mode == "apply" and deployment.ready:
-        # Avoid reading the entire GitHub history every 10 seconds once the
-        # same set of running VMs has confirmed, durable notification receipts.
-        sent = deployment.ready == getattr(deployment, "notified", None)
-        if not sent:
-            deployment.stage = "邮件通知"
-            auth, options = deployment.mail_options
-            sent = Mailer(auth, **options).send(deployment.ready)
-            if sent:
-                deployment.notified = deployment.ready.copy()
+    apply = mode == "apply"
+    complete = deployment.run(apply)
+    verified = apply and finish_ready(deployment, deployment)
     if mode == "check":
         deployment.stage = "订阅查询"
         auth, options = deployment.mail_options
@@ -732,17 +776,15 @@ def reconcile(deployment, mode):
         active = mailer.active()
         mailer.receipts.delivered()
         print("Email subscription:", "active" if active else "pending confirmation")
-    primary_done = complete and sent and len(deployment.ready) == len(PLAN)
+    primary_done = complete and verified and len(deployment.ready) == len(PLAN)
     trial = deployment.trial
     if trial is None or trial.finished:
         return primary_done
     try:
-        print("独立临时 ARM · 2 核 12 GB · 50 GB · 120 VPU/GB")
-        trial_done = trial.run(mode == "apply")
-        if mode == "apply" and trial.ready:
-            trial.stage = "邮件通知"
-            auth, options = deployment.mail_options
-            trial_done = Mailer(auth, **options).send(trial.ready) and trial_done
+        print(f"独立临时 ARM · 2 核 12 GB · 50 GB · {boot.INITIAL} → {boot.TARGET} VPU/GB")
+        trial_done = trial.run(apply)
+        if apply and trial.ready:
+            trial_done = finish_ready(deployment, trial) and trial_done
             if trial_done:
                 trial.ledger.receipts.save(trial.done_key, "success")
                 trial.finished = True
@@ -781,11 +823,14 @@ def read_switch(deployment, mode, deadline):
                 deployment.controls = Controls(receipts, history, mode == "apply")
                 deployment.ledger.restore(history)
                 if mode == "apply":
+                    deployment.upgrades = boot.Upgrades(receipts, history)
                     deployment.journal = Journal(receipts, [s.name for s in (*PLAN, EXTRA)], history)
                 if getattr(deployment, "trial", None) is not None:
                     deployment.trial.ledger.restore(history)
                     deployment.trial.controls = deployment.controls
                     deployment.trial.journal = deployment.journal
+                    if mode == "apply":
+                        deployment.trial.upgrades = deployment.upgrades
                     deployment.trial.finished = deployment.trial.done_key in history
             return True
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
@@ -898,7 +943,7 @@ if __name__ == "__main__":
     try:
         mode = os.environ.get("MODE", "check")
         print(f"Primary target: 1 ARM {ARM_OCPUS} OCPUs / {ARM_MEMORY_GB} GB, 2 AMD Micro, "
-              f"200 GB total storage, {BOOT_VPUS_PER_GB} VPU/GB per boot volume (potential charges).")
+              f"200 GB total storage, {boot.INITIAL} → {boot.TARGET} VPU/GB per boot volume (potential charges).")
         passes = {"apply-once": 1, "apply-sample": 8}.get(os.getenv("RUN_LENGTH"), BATCH_SIZE)
         completed = run_batch(Deployment(), mode, passes)
         if completed and mode == "apply":

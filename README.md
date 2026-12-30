@@ -1,19 +1,27 @@
 # OCI free instance plan
 
-A small infrastructure deployment for Singapore West. It targets a new pass every 10–15 seconds and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs are verified, OCI has accepted their notifications and the extra launch is complete or its window has closed.
+A small infrastructure deployment for Singapore West. It targets a new pass every 10–15 seconds and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs and their boot performance are verified, OCI has accepted their notifications and the extra launch and disk verification are complete or its window closed without a launch.
 
 | Shape | Quantity | Configuration | Boot disk per VM |
 | --- | ---: | --- | ---: |
-| VM.Standard.A1.Flex | 1 | 4 OCPUs, 24 GB memory | 100 GB at 120 VPUs/GB |
-| VM.Standard.E2.1.Micro | 2 | Fixed micro | 50 GB at 120 VPUs/GB |
+| VM.Standard.A1.Flex | 1 | 4 OCPUs, 24 GB memory | 100 GB at 10 → 120 VPUs/GB |
+| VM.Standard.E2.1.Micro | 2 | Fixed micro | 50 GB at 10 → 120 VPUs/GB |
 
 ### Time-limited additional A1
 
-One additional A1 uses 2 OCPUs, 12 GB of memory and a 50 GB boot volume at 120 VPUs/GB. All four machines together can incur PAYG charges, with 6 A1 OCPUs, 36 GB of A1 memory and 250 GB of storage. The additional machine has a separate compartment, resource caps, SSH key, capacity report, retry token and acceptance record. The three primary slots keep their existing configuration and 200 GB cap.
+One additional A1 uses 2 OCPUs, 12 GB of memory and a 50 GB boot volume initially at 10 VPUs/GB, then 120 VPUs/GB. All four machines together can incur PAYG charges, with 6 A1 OCPUs, 36 GB of A1 memory and 250 GB of storage. The additional machine has a separate compartment, resource caps, SSH key, capacity report, retry token and acceptance record. The three primary slots keep their existing configuration and 200 GB cap.
 
 The extra slot requires three Actions secrets. `OCI_TRIAL_COMPARTMENT` identifies the separate compartment, `SSH_TRIAL` holds the public key without its comment and `OCI_TRIAL_UNTIL` is an exclusive Unix timestamp in seconds. An independent, time-limited IAM permission also gates creation. The planner checks the deadline again just before sending the request. It leaves existing instances running, sends a notification after verification and never replaces an instance that started successfully. The cutoff is fixed in advance. It does not track early credit exhaustion.
 
-**Potential storage charges.** New boot volumes request Ultra High Performance (120 VPUs/GB). A 200 GB capacity allowance alone does not establish a performance discount. Budget alerts do not stop spending. The workflow leaves existing volumes unchanged.
+### Boot performance after launch
+
+All four slots request Balanced (10 VPUs/GB) at launch. The runner checks RUNNING, placement, size, SSH key, primary network, public IPv4 and the single attached boot disk. It permanently locks the instance slot before sending the ready email or changing the disk. A boot/v1 receipt pins the verified instance and disk using opaque digests. A missing launch response requires a matching pinned request and creation time. Unverified resources are left untouched.
+
+The existing launcher requires VOLUME_UPDATE restricted to UpdateBootVolume in the two deployment compartments and the selected region. This operation permits other boot volume edits under OCI IAM. The planner submits only vpusPerGB=120 with the original boot volume ID and its current ETag after checking the attachment again. It never resizes, detaches, deletes or replaces a disk. Check mode is read-only.
+
+Completion requires a later read confirming 120 VPUs/GB, including the effective setting if reported. The runner waits five minutes in the current batch before retrying a pending update. A new runner checks the original disk again before writing. Every retry uses a fresh read and the shared OCI throttle. A failed upgrade cannot unlock an instance slot. A separate email receipt limits upgrade warnings to one accepted notice per instance.
+
+**Potential storage charges.** Ultra High Performance may incur charges. A 200 GB capacity allowance alone does not establish a performance discount. Budget alerts do not stop spending.
 
 This plan targets a PAYG tenancy with a verified A1 monthly zero-price tier of 3,000 OCPU-hours and 18,000 GB-hours. A 31-day month consumes 2,976 OCPU-hours and 17,856 GB-hours. The tier is shared across the tenancy. Check your own current subscription, other usage, home region and storage before enabling. Compartment quotas limit resources and cannot guarantee a zero bill.
 
@@ -29,7 +37,7 @@ Each pass checks the network, existing instances, boot volumes and durable launc
 
 An available shape gets at most the reported number of attempts. A missing count permits one. A complete report that explicitly says OUT_OF_HOST_CAPACITY permits one controlled direct attempt per compartment. If both primary shapes lack capacity, the planner alternates A1 and AMD. It never submits on invalid reports, unsupported hardware or failed inventory reads. The observation-only comparison of 1/6, 2/12 and 3/18 does not select the configuration of any launch.
 
-Each slot starts with OCI automatic fault-domain selection. After a definite capacity rejection, its next attempt moves through FD1, FD2, FD3 and back to automatic selection. Each request uses the same placement as its report. Logs record shape, placement, response status, allowlisted error category, a short digest of the request ID, and elapsed times. The report-to-SDK interval includes earlier serial calls. Public logs omit OCIDs, raw responses, retry tokens and addresses. A performance mismatch triggers a warning, never a volume change.
+Each slot starts with OCI automatic fault-domain selection. After a definite capacity rejection, its next attempt moves through FD1, FD2, FD3 and back to automatic selection. Each request uses the same placement as its report. Logs record shape, placement, response status, allowlisted error category, a short digest of the request ID, and elapsed times. The report-to-SDK interval includes earlier serial calls. Public logs omit OCIDs, raw responses, retry tokens and addresses. The initial launch and the in-place boot performance update are tracked separately.
 
 For LimitExceeded or QuotaExceeded the operator reads the relevant CPU, memory and storage headroom using GetResourceAvailability in the affected compartment. A shortage or failed verification holds that slot for the batch. Verified remaining capacity permits at most three retries on subsequent passes. Service quotas do not establish free billing allowances.
 

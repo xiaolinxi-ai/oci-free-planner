@@ -105,7 +105,7 @@ class LivePathTests(unittest.TestCase):
         self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}),60)
         for c in calls:
             req = c.args[0]
-            self.assertEqual(req.source_details.boot_volume_vpus_per_gb,120)
+            self.assertEqual(req.source_details.boot_volume_vpus_per_gb,10)
             if req.shape == p.ARM:
                 self.assertEqual((req.shape_config.ocpus,req.shape_config.memory_in_gbs), (4,24))
                 self.assertEqual(req.source_details.boot_volume_size_in_gbs,100)

@@ -24,6 +24,11 @@ class TemporarySlot(unittest.TestCase):
                      control_receipts=Mock(),mail_options=({},{}),run=Mock(return_value=False),ready={})
         self.t=t=p.TrialDeployment(self.owner)
         self.owner.trial=t
+        self.owner.upgrades=t.upgrades=Mock(alerts=set())
+        self.owner.upgrades.check.return_value=True
+        self.owner.by_name={"vm":p.PLAN[0],"vm2":p.PLAN[1]}
+        self.owner.boot_disks={}
+        t.boot_disks={}
         t.validate_network=Mock()
         t.ledger.restore(set())
         t.iam.list_compartments.return_value=page([N(id=c,lifecycle_state='ACTIVE') for c in t.children])
@@ -42,7 +47,7 @@ class TemporarySlot(unittest.TestCase):
         self.submit.assert_called_once()
         req=self.submit.call_args.args[0]
         self.assertEqual((req.compartment_id,req.shape,req.shape_config.ocpus,req.shape_config.memory_in_gbs),('extra',p.ARM,2,12))
-        self.assertEqual((req.source_details.boot_volume_size_in_gbs,req.source_details.boot_volume_vpus_per_gb),(50,120))
+        self.assertEqual((req.source_details.boot_volume_size_in_gbs,req.source_details.boot_volume_vpus_per_gb),(50,10))
         self.assertTrue(req.create_vnic_details.assign_public_ip)
         self.assertEqual(self.capacity.call_args.args[0].compartment_id,'extra')
         token=self.submit.call_args.kwargs['opc_retry_token']
@@ -111,18 +116,21 @@ class TemporarySlot(unittest.TestCase):
 
     def test_only_cache_successful_mail_receipts_until_inventory_changes(self):
         self.owner.ready = {"first": ("vm", "ip")}
+        self.owner.boot_disks["first"] = Mock()
         self.t.finished = True
         with patch("notify.Mailer") as mail:
             mail.return_value.send.side_effect = [False, True, True]
             for _ in range(3):
                 p.reconcile(self.owner, "apply")
             self.assertEqual(mail.return_value.send.call_count, 2)
+            self.owner.boot_disks["second"] = Mock()
             self.owner.ready["second"] = ("vm2", "ip2")
             p.reconcile(self.owner, "apply")
             self.assertEqual(mail.return_value.send.call_count, 3)
 
     def test_only_primary_continues_after_notification(self):
         self.t.run=Mock(return_value=True)
+        self.t.boot_disks["trial"]=Mock()
         self.t.ready={'trial':(p.EXTRA.name,'example')}
         with patch('notify.Mailer') as cls:
             cls.return_value.send.return_value=True
@@ -134,7 +142,9 @@ class TemporarySlot(unittest.TestCase):
             self.t.ledger.receipts.save.assert_called_once_with(self.t.done_key,'success')
 
     def test_primary_complete_waits_for_extra_or_deadline(self):
-        self.owner.ready={i:None for i in range(3)}
+        self.owner.by_name=p.BY_NAME
+        self.owner.ready={i:(s.name,'ip') for i,s in enumerate(p.PLAN)}
+        self.owner.boot_disks={i:Mock() for i in self.owner.ready}
         self.owner.run.return_value=True
         with patch('notify.Mailer') as cls:
             cls.return_value.send.return_value=True
