@@ -45,24 +45,26 @@ class Pending:
     generation: int
     instance: str
     work: str
+    placement: int | None = None
 
     def encode(self):
-        return f"{self.generation}/{self.instance}/{self.work}"
+        value = f"{self.generation}/{self.instance}/{self.work}"
+        return value if self.placement is None else f"{value}/{self.placement}"
 
     @classmethod
     def parse(cls, text):
-        if not re.fullmatch(r"[0-9]{1,10}/[0-9a-f]{32}/(?:[0-9a-f]{32}|-)", text):
+        if not re.fullmatch(r"[0-9]{1,10}/[0-9a-f]{32}/(?:[0-9a-f]{32}|-)(?:/[0-3])?", text):
             raise UncertainLaunch("Bad provisioning receipt")
-        generation, instance, work = text.split("/")
-        return cls(int(generation), instance, work)
+        generation, instance, work, *placement = text.split("/")
+        return cls(int(generation), instance, work, int(placement[0]) if placement else None)
 
 
-def from_response(generation, response):
+def from_response(generation, response, placement=None):
     # A partial or unidentifiable HTTP success still locks the slot.
     vm = digest(getattr(getattr(response, "data", None), "id", None))
     if vm == "-":
         return None
-    return Pending(generation, vm, digest(work_id(response)))
+    return Pending(generation, vm, digest(work_id(response)), placement)
 
 
 def work_id(response):

@@ -6,6 +6,17 @@ import re
 import time
 
 PLACEMENTS = (None, "FAULT-DOMAIN-1", "FAULT-DOMAIN-2", "FAULT-DOMAIN-3")
+# One block per ten definitive outcomes, shifted to avoid sampling the same
+# positions every fifth round. Neither timers nor ambiguous replies advance it.
+PLACEMENT_ORDER = (0, 1, 0, 2, 0, 0, 0, 1, 0, 3)
+
+
+def placement(generation):
+    block, index = divmod(generation, len(PLACEMENT_ORDER))
+    shift = block % 5   # Repeat after 50 generations, even across a runner change.
+    return PLACEMENTS[PLACEMENT_ORDER[(index + shift) % len(PLACEMENT_ORDER)]]
+
+
 # OCI retry tokens last up to 24h. Leave a margin for time skew and request duration.
 REPLAY_SECONDS = 23 * 3600
 PREFIX = "attempt/v2/"
@@ -20,10 +31,11 @@ class Slot:
     generation: int = 0
     since: int = 0
     signature: str = ""
+    pinned: int | None = None
 
     @property
     def domain(self):
-        return PLACEMENTS[self.generation % len(PLACEMENTS)]
+        return PLACEMENTS[self.pinned] if self.pinned is not None else placement(self.generation)
 
     def token(self, original):
         # The initial auto-placement attempt preserves the previous release's token.
@@ -36,6 +48,7 @@ class Slot:
                            not 0 <= time.time() - self.since < REPLAY_SECONDS):
             raise UncertainLaunch("Unsettled request changed or too old. Review OCI inventory.")
         if not self.since:
+            self.pinned = PLACEMENTS.index(self.domain)
             self.since = max(1, int(time.time()))
             self.signature = signature
 
@@ -44,18 +57,23 @@ class Slot:
         self.settled()
 
     def settled(self):
-        self.since, self.signature = 0, ""
+        self.since, self.signature, self.pinned = 0, "", None
 
     def encode(self):
-        return (f"{self.generation}.{self.since}.{self.signature}"
+        return (f"{self.generation}.{self.since}.{self.signature}.{self.pinned}"
                 if self.since else str(self.generation))
 
     @classmethod
     def decode(cls, text):
-        if not re.fullmatch(r"[0-9]{1,10}(?:\.[1-9][0-9]{0,10}\.[0-9a-f]{16})?", text):
+        if not re.fullmatch(r"[0-9]{1,10}(?:\.[1-9][0-9]{0,10}\.[0-9a-f]{16}(?:\.[0-3])?)?", text):
             raise UncertainLaunch("Invalid slot record")
         n, *rest = text.split(".")
-        return cls(int(n), int(rest[0]), rest[1]) if rest else cls(int(n))
+        if not rest:
+            return cls(int(n))
+        # Pre-weighting journals implicitly used round robin. Preserve the exact
+        # previous payload and token until the ambiguous operation is settled.
+        pin = int(rest[2]) if len(rest) == 3 else int(n) % len(PLACEMENTS)
+        return cls(int(n), int(rest[0]), rest[1], pin)
 
 
 def fingerprint(details, retry):

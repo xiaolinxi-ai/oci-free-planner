@@ -95,9 +95,9 @@ class PlacementTests(unittest.TestCase):
         self.restart()
         self.base.simulate_batch(1)
         calls = self.submit.call_args_list
-        self.assertEqual([c.args[0].fault_domain for c in calls], list(PLACEMENTS)+[None])
+        self.assertEqual([c.args[0].fault_domain for c in calls], [None, PLACEMENTS[1], None, PLACEMENTS[2], None])
         self.assertEqual([c.args[0].shape_availabilities[0].fault_domain for c in self.capacity.call_args_list],
-                         list(PLACEMENTS)+[None])
+                         [None, None])
         self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}), 5)
         self.assertNotIn("private-request-id", self.base.output.getvalue())
         for c in calls:
@@ -112,7 +112,7 @@ class PlacementTests(unittest.TestCase):
         self.restart()
         self.base.simulate_batch(2)
         calls=self.submit.call_args_list
-        self.assertEqual([c.args[0].fault_domain for c in calls], [None,PLACEMENTS[1],PLACEMENTS[1],PLACEMENTS[2]])
+        self.assertEqual([c.args[0].fault_domain for c in calls], [None,PLACEMENTS[1],PLACEMENTS[1],None])
         self.assertEqual(calls[1].kwargs, calls[2].kwargs)
         self.assertNotEqual(calls[2].kwargs,calls[3].kwargs)
         self.restart()
@@ -171,3 +171,35 @@ class PlacementTests(unittest.TestCase):
         data=p.Deployment.diagnostic(error)
         self.assertNotIn("private",data)
         self.assertIn("HTTP 500",data)
+
+
+class WeightedPlacementTests(unittest.TestCase):
+    def test_each_ten_attempt_block_and_each_report_phase(self):
+        from collections import Counter
+        expected = Counter(dict(zip(PLACEMENTS, [6, 2, 1, 1])))
+        for offset in range(50):
+            # A pre-existing journal might start anywhere in the cycle.
+            sampled = [Slot(i).domain for i in range(offset, offset+50, 5)]
+            self.assertEqual(Counter(sampled), expected)
+            block = [Slot(i).domain for i in range(10*offset, 10*offset+10)]
+            self.assertEqual(Counter(block), expected)
+
+    def test_legacy_ambiguous_fd2_pinned_until_rejected(self):
+        signature = "f" * 16
+        legacy = Slot.decode("2.100." + signature)
+        self.assertNotEqual(legacy.domain, Slot(2).domain)
+        with patch.object(p.time, "time", return_value=110):
+            with self.assertRaises(UncertainLaunch):
+                legacy.plan("a"*16)
+            legacy.plan(signature)
+            restored = Slot.decode(legacy.encode())
+            self.assertEqual(restored.domain, PLACEMENTS[2])
+            self.assertEqual(restored.token("old"), Slot(2).token("old"))
+            restored.rejected()
+            self.assertEqual(restored, Slot(3))
+            self.assertNotEqual(restored.token("old"), legacy.token("old"))
+
+    def test_bad_placement_record_is_not_silently_rotated(self):
+        for suffix in (".4", ".-1", ".AUTO", ".0.2"):
+            with self.assertRaises(UncertainLaunch):
+                Slot.decode("2.100." + "f"*16 + suffix)

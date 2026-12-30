@@ -111,7 +111,7 @@ class LivePathTests(unittest.TestCase):
                 self.assertEqual(req.source_details.boot_volume_size_in_gbs,100)
             else:
                 self.assertEqual(req.source_details.boot_volume_size_in_gbs,50)
-        self.assertEqual(self.report.call_count,60)
+        self.assertEqual(self.report.call_count,12)
 
     def test_readonly_samples_without_starting_trial(self):
         self.d.monitor_sizes = True
@@ -176,7 +176,8 @@ class LivePathTests(unittest.TestCase):
         err = subprocess.TimeoutExpired("gh",15)
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(3,[True,err,err,err,True])
-        self.assertEqual(self.report.call_count,2)
+        self.assertEqual(self.report.call_count,1)
+        self.assertEqual(self.submit.call_count,2)
         self.assertEqual(self.base.now,24)
         self.assertIn("跳过本轮",self.base.output.getvalue())
 
@@ -204,7 +205,7 @@ class LivePathTests(unittest.TestCase):
         self.submit.side_effect = reject
         self.base.simulate_batch(36)
         self.assertEqual(starts, [(576 + i * 24, 24) for i in range(10)] + [(816, 12), (828, 12)])
-        self.assertEqual(self.report.call_count, 13)
+        self.assertEqual(self.report.call_count, 5)
         self.assertEqual(self.d.controls.level, 0)
         self.assertEqual(self.submit.call_args_list[0].kwargs, self.submit.call_args_list[1].kwargs)
 
@@ -213,6 +214,7 @@ class LivePathTests(unittest.TestCase):
         self.d.trial = Mock(finished=False, ready={}, done_key="trial", root=self.d.root, sl=self.d.sl,
                             ad=self.d.ad, subnet=self.d.subnet, children=self.d.children,
                             dest="trial",scopes={"trial"})
+        self.d.trial.ledger.watches = {}
         self.d.trial.run.return_value = False
         self.d.validate_network.side_effect = oci.exceptions.ServiceError(429, "TooManyRequests", {}, "")
         self.base.simulate_batch(3)

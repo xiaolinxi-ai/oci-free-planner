@@ -20,7 +20,8 @@ from notify import Receipts
 import boot
 import recovery
 from controls import Controls, retry_after
-from attempts import Journal, Slot, UncertainLaunch, fingerprint
+from attempts import Journal, Slot, UncertainLaunch, fingerprint, PLACEMENTS
+from metrics import BatchStats
 
 REGION = "ap-singapore-2"
 LOCAL_TIME = timezone(timedelta(hours=8))
@@ -28,6 +29,7 @@ ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
 POLL_MIN, POLL_MAX = 8, 10
+REPORT_EVERY = 5
 OBSERVE_EVERY = 10
 BATCH_SIZE = 360
 RETRY_DELAYS = (2, 5)
@@ -48,12 +50,12 @@ class RunLog:
     def add(self, line):
         self.lines.append(line)
 
-    def flush(self):
+    def flush(self, summary_enabled=True):
         # Defer all log I/O until launches are submitted, including on exceptions.
         for line in self.lines:
             print(line, flush=True)
         summary = os.getenv("GITHUB_STEP_SUMMARY")
-        if summary and self.lines:
+        if summary_enabled and summary and self.lines:
             try:
                 with Path(summary).open("a", encoding="utf-8") as out:
                     out.write("### 新加坡西区库存与创建结果\n\n")
@@ -204,10 +206,10 @@ class LaunchLedger:
         blocked = {spec.shape for spec in missing if spec not in eligible}
         return [spec for spec in eligible if spec.shape not in blocked]
 
-    def accept(self, spec, response=None, generation=0):
+    def accept(self, spec, response=None, generation=0, placement=None):
         if spec not in self.known:
             watch = self.watches[spec]
-            pending = recovery.from_response(generation, response)
+            pending = recovery.from_response(generation, response, placement)
             if pending:
                 watch.start(self.receipts, pending)
             elif watch.failed:
@@ -257,6 +259,11 @@ class Deployment:
     monitor_sizes = False
     round_number = 0
     single_size_index = None
+    direct_shapes = None
+    stats = None
+
+    def group(self, shape):
+        return f"A1 {self.cpu}/{self.ram}" if shape == ARM else "AMD Micro"
 
     def __init__(self):
         self.root = secret("OCI_TENANCY")
@@ -448,6 +455,8 @@ class Deployment:
             f"{cpu} 核 {ram} GB {found[cpu, ram]}" for cpu, ram in sizes))
 
     def capacity(self, remaining, log):
+        # Never fall back to stale permissions after an incomplete/failed read.
+        self.direct_shapes = None
         wanted = {s.shape for s in remaining}
         targets = {sh: self.slot(next(x for x in remaining if x.shape == sh)).domain for sh in wanted}
         query = [m.CreateCapacityReportShapeAvailabilityDetails(
@@ -488,6 +497,10 @@ class Deployment:
             size = f" · {self.cpu} 核 {self.ram} GB" if shape == ARM else ""
             log.add(f"{LABEL[shape]} · {availability} · {status} · OCI 报告数量 {reported}{size} · {targets[shape] or 'AUTO'}")
         require(set(result) == wanted, "Incomplete capacity report")
+        self.direct_shapes = {sh: bool(count) or sh in self.shortages for sh, count in result.items()}
+        if self.stats:
+            for shape, count in result.items():
+                self.stats.report(self.group(shape), targets[shape], count)
         return result, received_ns
 
     def image(self, spec):
@@ -579,11 +592,13 @@ class Deployment:
         outcome = "请求未确认"
         diagnostic = ""
         ended_ns = None
+        accepted = False
         if self.journal:
             require(self.journal.opened, "Unarmed launch")
         started_ns = time.monotonic_ns()
         try:
             self.accepted_response = self.compute.launch_instance(details, opc_retry_token=retry)
+            accepted = True
             outcome = "请求已受理，等待启动验证"
             return True
         except oci.exceptions.ServiceError as ex:
@@ -618,10 +633,14 @@ class Deployment:
             raise
         finally:
             elapsed = ((ended_ns or time.monotonic_ns()) - started_ns) / 1e6
-            delay = (started_ns - received_ns) / 1e6
+            timing = ("无报告直提" if received_ns is None else
+                      f"收到报告至调用 SDK {(started_ns - received_ns) / 1e6:.3f} ms")
             log.add(f"{LABEL[spec.shape]} · {spec.name} · {outcome} · "
                     f"{domain} · 第 {number+1} 组 · {'原令牌复核' if replay else '首次提交'} · "
-                    f"收到报告至调用 SDK {delay:.3f} ms · SDK 请求耗时 {elapsed:.1f} ms · {diagnostic}")
+                    f"{timing} · SDK 请求耗时 {elapsed:.1f} ms · {diagnostic}")
+            if self.stats:
+                self.stats.submission(self.group(spec.shape), details.fault_domain, elapsed, replay,
+                                      accepted, spec.name, number)
 
     def expired(self):
         return self.stop_at is not None and time.time() >= self.stop_at
@@ -693,7 +712,21 @@ class Deployment:
             self.journal.begin()
         try:
             self.stage = "库存查询"
-            available, received_ns = self.capacity(remaining, log)
+            shapes = {spec.shape for spec in remaining}
+            sample = (not create or not self.controls or not self.round_number
+                      or (self.round_number - 1) % REPORT_EVERY == 0
+                      or not shapes.issubset(self.direct_shapes or {}))
+            if sample:
+                available, received_ns = self.capacity(remaining, log)
+                probe_shapes = self.shortages
+            else:
+                # Never reuse positive counts. Permit only one serial direct
+                # attempt per compartment after fresh inventory and ledger checks.
+                wait_until(self.report_not_before)
+                self.report_not_before = time.monotonic() + self.interval
+                received_ns = None
+                available = dict.fromkeys(shapes, 0)
+                probe_shapes = {sh for sh in shapes if self.direct_shapes[sh]}
             if not create:
                 log.add("只读检查 · 未提交创建请求")
                 if getattr(self, "limits", None) is not None:
@@ -705,9 +738,10 @@ class Deployment:
             else:
                 candidates = {}
                 for spec in remaining:
-                    if spec.shape in self.shortages:
+                    if spec.shape in probe_shapes:
                         candidates.setdefault(spec.shape, spec)
-                probe = self.controls.direct(list(candidates.values())) if self.controls else None
+                eligible = [s for s in candidates.values() if getattr(self, "quota_errors", {}).get(s.name, 0) <= 3]
+                probe = self.controls.direct(eligible) if self.controls else None
                 targets = {}
                 self.stage = "实例创建"
                 for spec in remaining:
@@ -718,7 +752,8 @@ class Deployment:
                     if targets.setdefault(spec.shape, fd) != fd:
                         continue
                     if spec == probe:
-                        log.add(f"缺货直试 · {spec.name} · {fd or 'AUTO'}")
+                        source = "缺货直试" if sample else "跳过库存查询"
+                        log.add(f"{source} · {spec.name} · {fd or 'AUTO'}")
                     elif available[spec.shape] <= 0:
                         continue
                     if self.launch(spec, prepared[spec], received_ns, log):
@@ -729,10 +764,11 @@ class Deployment:
                     else:
                         available[spec.shape] = 0
         finally:
-            log.flush()
             for spec, response in launched:
-                self.ledger.accept(spec, response, self.slot(spec).generation)
-                self.slot(spec).settled()
+                slot = self.slot(spec)
+                self.ledger.accept(spec, response, slot.generation, PLACEMENTS.index(slot.domain))
+                slot.settled()
+            log.flush(summary_enabled=self.stats is None)
             if self.journal:
                 self.journal.inflight = False
         if launched:
@@ -806,7 +842,16 @@ def finish_ready(owner, deployment):
 
 def reconcile(deployment, mode):
     deployment.sample_due = False
-    done = reconcile_plans(deployment, mode)
+    try:
+        done = reconcile_plans(deployment, mode)
+    finally:
+        stats = getattr(deployment, "stats", None)
+        if stats:
+            stats.observe(deployment)
+            if deployment.trial is not None:
+                stats.observe(deployment.trial)
+            if deployment.round_number % 30 == 0:
+                stats.publish()
     # Diagnostic sizes never delay a live report or feed a launch decision.
     if deployment.sample_due:
         deployment.stage = "小规格只读监测"
@@ -814,7 +859,7 @@ def reconcile(deployment, mode):
         try:
             deployment.observe_sizes(extra)
         finally:
-            extra.flush()
+            extra.flush(summary_enabled=stats is None)
     return done
 
 
@@ -881,6 +926,9 @@ def read_switch(deployment, mode, deadline):
                 deployment.controls = Controls(receipts, history, mode == "apply")
                 deployment.ledger.restore(history)
                 if mode == "apply":
+                    deployment.stats = BatchStats()
+                    deployment.direct_shapes = None
+                    deployment.stats.observe(deployment)
                     deployment.upgrades = boot.Upgrades(receipts, history)
                     deployment.journal = Journal(receipts, [s.name for s in (*PLAN, EXTRA)], history)
                 if getattr(deployment, "trial", None) is not None:
@@ -888,6 +936,9 @@ def read_switch(deployment, mode, deadline):
                     deployment.trial.controls = deployment.controls
                     deployment.trial.journal = deployment.journal
                     if mode == "apply":
+                        deployment.trial.stats = deployment.stats
+                        deployment.trial.direct_shapes = None
+                        deployment.stats.observe(deployment.trial)
                         deployment.trial.upgrades = deployment.upgrades
                     deployment.trial.finished = deployment.trial.done_key in history
             return True
@@ -909,6 +960,8 @@ def run_batch(deployment, mode, passes=BATCH_SIZE):
         journal = getattr(deployment, "journal", None)
         if mode == "apply" and journal is not None:
             journal.seal()
+            if getattr(deployment, "stats", None):
+                deployment.stats.publish(final=True)
 
 
 def poll_interval():
@@ -949,6 +1002,7 @@ def _batch(deployment, mode, passes):
                     deployment.interval = interval
                     if getattr(deployment, "trial", None) is not None:
                         deployment.trial.interval = interval
+                        deployment.trial.round_number = number
                 print(f"第 {number}/{passes} 轮 · {stamp} · 目标间隔 {interval} 秒"
                       + (" · OCI 降频" if slow else ""), flush=True)
             if controls:

@@ -178,3 +178,46 @@ class BatchRecovery(unittest.TestCase):
         self.base.simulate_batch(5)
         self.submit.assert_not_called()
         self.q.assert_not_called()
+
+    def test_accepted_failure_and_termination_are_distinct_and_counted_once(self):
+        self.base.simulate_batch(3)
+        row = self.d.stats.groups["A1 4/24", "AUTO"]
+        self.assertEqual((row.accepted, row.ready, row.failed, row.terminated), (1,0,1,1))
+        self.assertIn("本批按请求故障域统计", self.base.summary.read_text())
+        self.restart()
+        self.base.simulate_batch(3)
+        new = self.d.stats.groups["A1 4/24", "FAULT-DOMAIN-1"]
+        self.assertEqual((new.calls, new.accepted, new.inherited, new.terminated, new.failed), (1,1,0,0,0))
+        self.assertNotIn(("A1 4/24", "AUTO"), self.d.stats.groups)
+
+    def test_missing_vm_is_not_termination_evidence(self):
+        self.d.tombstones = {}
+        self.base.simulate_batch(3)
+        row = self.d.stats.groups["A1 4/24", "AUTO"]
+        self.assertEqual((row.accepted, row.ready, row.failed, row.terminated), (1,0,1,0))
+
+    def test_carry_in_ready_counted_once_across_batches(self):
+        self.d.tombstones = {}
+        self.base.simulate_batch(1)
+        self.restart()
+        self.d.inventory.side_effect = lambda: []
+        self.base.simulate_batch(3)
+        row = self.d.stats.groups["A1 4/24", "AUTO"]
+        self.assertEqual((row.accepted, row.inherited, row.ready, row.terminated), (0,1,1,0))
+        self.restart()
+        self.base.simulate_batch(2)
+        self.assertFalse(self.d.stats.groups)
+        self.submit.assert_called_once()
+
+    def test_statistics_failure_cannot_prevent_acceptance_receipt(self):
+        from unittest.mock import patch
+        import metrics
+        with patch.object(metrics, "Counts", side_effect=ValueError("private")):
+            self.base.simulate_batch(1)
+        self.assertTrue(self.d.stats.disabled)
+        self.assertIn("汇总不可用", self.base.output.getvalue())
+        self.assertNotIn("private", self.base.output.getvalue())
+        self.restart()
+        self.q.return_value = page()
+        self.base.simulate_batch(6)
+        self.submit.assert_called_once()
