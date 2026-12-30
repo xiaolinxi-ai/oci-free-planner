@@ -10,7 +10,7 @@ on:
         required: true
         type: choice
         default: check
-        options: [check, apply, apply-once, resume, setup-test]
+        options: [check, apply, apply-once, apply-sample, resume, setup-test]
 
 permissions: {}
 concurrency:
@@ -43,11 +43,13 @@ jobs:
       - name: Install verified OCI SDK
         run: >-
           python -m pip install --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r requirements.txt
-      - name: Check limits and capacity every minute (up to 60 passes)
+      - name: Run offline guard tests
+        run: python -m unittest
+      - name: Check placement and launch every 20–30 seconds when possible
         id: plan
         env:
-          MODE: ${{ vars.PROVISIONING_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.mode == 'apply' || inputs.mode == 'apply-once') && 'apply' || 'check' }}
-          SINGLE_PASS: ${{ inputs.mode == 'apply-once' }}
+          MODE: ${{ vars.PROVISIONING_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.mode == 'apply' || inputs.mode == 'apply-once' || inputs.mode == 'apply-sample') && 'apply' || 'check' }}
+          RUN_LENGTH: ${{ inputs.mode }}
           OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
           OCI_USER: ${{ secrets.OCI_USER }}
           OCI_SIGNING_KEY: ${{ secrets.OCI_SIGNING_KEY }}

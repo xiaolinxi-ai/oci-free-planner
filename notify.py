@@ -38,7 +38,7 @@ class Receipts:
 
     def delivered(self):
         result = set()
-        for page in range(1, 11):
+        for page in range(1, 201):
             items = self.api(f"commits/{self.rev}/statuses?per_page=100&page={page}")
             ensure(isinstance(items, list))
             for item in items:
@@ -53,7 +53,7 @@ class Receipts:
                     description="Notification accepted" if state == "success" else "Sending notification")
         if context.startswith("launched/"):
             body["description"] = "Instance launch recorded"
-        elif context.startswith("poll/"):
+        elif context.startswith(("poll/", "attempt/v2/")):
             body["description"] = "Polling control checkpoint"
         for delay in (0, 2, 5):
             if delay:

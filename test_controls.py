@@ -1,4 +1,4 @@
-"""Offline checks for the one-time trial, status reads, cooldown and disk readback."""
+"""Offline checks for controlled probes, status reads, cooldown and disk readback."""
 import io
 import subprocess
 import unittest
@@ -26,49 +26,27 @@ class ControlTests(unittest.TestCase):
         self.receipts.save.side_effect = lambda marker, state: self.history.add(marker)
         self.candidates = {"arm": p.PLAN[0], "amd": p.PLAN[1]}
         self.live = self.restore()
-        self.live.begin()
 
     def restore(self):
         return Controls(self.receipts, self.history.copy(), True)
 
-    def test_trial_limits_survive_runner_replacement(self):
-        for i in range(4):
-            c = self.restore()
-            c.begin()
-            self.assertEqual(c.reserve(self.candidates), p.PLAN[i % 2])
-            c.finish()
-            self.now += 899
-            self.assertIsNone(self.restore().reserve(self.candidates))
-            self.now += 1
-        self.assertEqual(len(self.restore().probes), 4)
-        self.assertFalse(self.restore().eligible())
-        self.now += 86400
-        self.restore().begin()
-        self.assertFalse(self.restore().eligible())
+    def test_rotation_ignores_retired_trial(self):
+        self.history.update({"poll/v1/pause","poll/v1/start/1","poll/v1/done/1/2"})
+        c=self.restore()
+        both=list(self.candidates.values())
+        self.assertEqual([c.direct(both) for _ in range(4)],both*2)
+        self.assertIsNone(c.direct([]))
+        c.throttle({})
+        self.assertIsNone(c.direct(both))
 
-    def test_deadline_even_with_unused_slots(self):
-        self.now += 3600
-        self.assertIsNone(self.restore().reserve(self.candidates))
-
-    def test_incomplete_reservation_never_replayed(self):
-        self.live.reserve(self.candidates)
-        self.now += 1000
-        self.assertFalse(self.restore().eligible())
-
-    def test_write_error_aborts_reservation(self):
-        self.receipts.save.side_effect = RuntimeError("failure")
-        with self.assertRaises(RuntimeError):
-            self.live.reserve(self.candidates)
-        self.assertFalse(self.live.probes)
-
-    def test_late_reservation_cannot_start_after_deadline(self):
-        self.receipts.save.side_effect = lambda *_: setattr(self,"now",self.now+3601)
-        self.assertIsNone(self.live.reserve(self.candidates))
+    def test_unrecognized_record_fails_closed(self):
+        self.history.add("poll/v1/bad")
+        with self.assertRaises(ValueError): self.restore()
 
     def test_persistent_cooldown_honors_retry_after_and_recovers(self):
         self.live.throttle({"Retry-After":"550"})
         self.assertEqual(self.restore().cooling(), 550)
-        self.assertTrue(self.restore().paused)
+        self.assertIsNone(self.restore().direct([p.PLAN[0]]))
         self.now += 550
         self.restore().throttle({})
         self.assertEqual(self.restore().cooling(), 600)
@@ -85,9 +63,8 @@ class ControlTests(unittest.TestCase):
     def test_readonly_never_writes(self):
         readonly = Controls(self.receipts, set(), False)
         self.receipts.save.reset_mock()
-        readonly.begin()
-        self.assertIsNone(readonly.reserve(self.candidates))
-        readonly.pause()
+        self.assertIsNone(readonly.direct([p.PLAN[0]]))
+        with self.assertRaises(RuntimeError): readonly.record("invalid")
         self.receipts.save.assert_not_called()
 
 
@@ -104,12 +81,12 @@ class LivePathTests(unittest.TestCase):
         self.report = self.d.compute.create_compute_capacity_report
         self.enterContext(patch.object(p.time, "time", side_effect=lambda: 10000 + self.base.now))
 
-    def test_all_missing_60_passes_only_four_extra_attempts(self):
+    def test_all_missing_one_alternating_attempt_per_pass(self):
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(60)
         calls = self.submit.call_args_list
-        self.assertEqual([c.args[0].shape for c in calls], [p.ARM,p.MICRO]*2)
-        self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}),2)
+        self.assertEqual([c.args[0].shape for c in calls], [p.ARM,p.MICRO]*30)
+        self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}),60)
         for c in calls:
             req = c.args[0]
             self.assertEqual(req.source_details.boot_volume_vpus_per_gb,120)
@@ -153,8 +130,7 @@ class LivePathTests(unittest.TestCase):
         self.base.rows[0] = base.report_row(p.ARM,1)
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(1)
-        self.submit.assert_called_once()
-        self.assertFalse(self.d.controls.probes)
+        self.assertEqual([c.args[0].shape for c in self.submit.call_args_list], [p.ARM, p.MICRO])
 
     def test_alt_message_does_not_block_other_shape(self):
         self.base.rows = [base.report_row(p.ARM,1),base.report_row(p.MICRO,1)]
@@ -167,18 +143,20 @@ class LivePathTests(unittest.TestCase):
                             ("TooManyRequests",429)]:
             self.assertFalse(p.no_host(oci.exceptions.ServiceError(status,code,{},"Out of host capacity")))
 
-    def test_unknown_launch_pauses_probes_even_with_new_runner(self):
+    def test_unknown_launch_retains_same_token_after_restart(self):
         self.submit.side_effect = oci.exceptions.RequestException("private")
-        self.base.simulate_batch(20)
-        self.submit.assert_called_once()
-        self.assertTrue(Controls(self.base.receipts,self.base.saved,True).paused)
+        with self.assertRaises(p.Guard): self.base.simulate_batch(1)
+        self.d.controls = None
+        with self.assertRaises(p.Guard): self.base.simulate_batch(1)
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(len({c.kwargs["opc_retry_token"] for c in self.submit.call_args_list}), 1)
 
     def test_read_switch_timeout_skips_round_only(self):
         err = subprocess.TimeoutExpired("gh",15)
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(3,[True,err,err,err,True])
         self.assertEqual(self.report.call_count,2)
-        self.assertEqual(self.base.now,120)
+        self.assertEqual(self.base.now,50)
         self.assertIn("跳过本轮",self.base.output.getvalue())
 
     def test_disabled_during_retry(self):
@@ -197,11 +175,11 @@ class LivePathTests(unittest.TestCase):
         self.submit.side_effect = oci.exceptions.ServiceError(429,"TooManyRequests",{"Retry-After":"570"},"private")
         self.base.simulate_batch(2)
         self.d.controls = None
-        self.base.simulate_batch(11)
+        self.submit.side_effect = empty_response()
+        self.base.simulate_batch(24)
         self.assertEqual(self.report.call_count,2)
-        self.submit.assert_called_once()
         self.assertEqual(self.d.controls.level,0)
-        self.assertTrue(self.d.controls.paused)
+        self.assertEqual(self.submit.call_count,2)
 
     def observations(self):
         data = []
@@ -213,9 +191,10 @@ class LivePathTests(unittest.TestCase):
 
     def test_small_sizes_cannot_trigger_any_launch(self):
         self.d.monitor_sizes = True
-        self.base.receipts.delivered.side_effect = lambda:{"poll/v1/pause"}
+        self.d.mail_options=({},{})
         self.report.side_effect = [self.base.unavailable(), self.observations()]
-        self.base.simulate_batch(1)
+        with patch("notify.Mailer"):
+            p.run_batch(self.d,"check")
         self.submit.assert_not_called()
         self.assertIn("1 核 6 GB AVAILABLE · 2 核 12 GB AVAILABLE · 3 核 18 GB AVAILABLE", self.base.output.getvalue())
 

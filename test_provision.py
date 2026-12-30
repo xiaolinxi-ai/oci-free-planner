@@ -21,6 +21,7 @@ def report_row(shape, count):
 
 class LaunchTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(p, "poll_interval", return_value=25))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.summary = Path(self.tmp.name) / "summary"
@@ -89,16 +90,15 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(text.count("收到报告至调用 SDK"), 3)
         self.assertNotIn("placeholder", text + self.output.getvalue())
 
-    def test_timeout_and_image_refresh_keep_one_token(self):
+    def test_timeout_blocks_replay_when_image_changes(self):
         self.d.compute.launch_instance.side_effect = TimeoutError()
-        for image in ("first", "newer"):
-            self.d.images[p.ARM] = image
-            self.d.ledger = p.LaunchLedger(self.d.dest, self.receipts)
-            with self.assertRaises(TimeoutError):
-                self.d.run(True)
-        calls = self.d.compute.launch_instance.call_args_list
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0].kwargs["opc_retry_token"], calls[1].kwargs["opc_retry_token"])
+        self.d.images[p.ARM] = "first"
+        with self.assertRaises(TimeoutError):
+            self.d.run(True)
+        self.d.images[p.ARM] = "newer"
+        with self.assertRaises(p.UncertainLaunch):
+            self.d.run(True)
+        self.d.compute.launch_instance.assert_called_once()
         self.assertFalse(self.saved)
 
     def test_no_relaunch_if_accepted_vm_temporarily_invisible(self):
@@ -199,8 +199,8 @@ class LaunchTests(unittest.TestCase):
         with patch.object(p.time, "monotonic", side_effect=lambda: clock[0]), \
              patch.object(p.time, "sleep", side_effect=advance), \
              patch.object(p, "workflow_active", return_value=True):
-            self.assertFalse(p.run_batch(self.d, "apply"))
-        self.assertEqual(reports, [4 + i * 60 for i in range(60)])
+            self.assertFalse(p.run_batch(self.d, "apply", 60))
+        self.assertEqual(reports, [4 + i * 25 for i in range(60)])
         self.assertEqual(self.d.image.call_count, 2)
         self.assertEqual(self.d.validate_network.call_count, 60)
         self.assertEqual(self.d.inventory.call_count, 61)
@@ -230,7 +230,7 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(self.d.inventory.call_count, 5)
         self.assertEqual(self.d.validate_network.call_count, 4)
         self.assertEqual(self.d.image.call_count, 2)
-        self.assertEqual(self.now, 67)
+        self.assertEqual(self.now, 32)
         output = self.output.getvalue()
         self.assertIn("库存查询 · ReadTimeout", output)
         self.assertIn("ConnectTimeout", output)
@@ -245,7 +245,7 @@ class LaunchTests(unittest.TestCase):
         api.side_effect = [oci.exceptions.RequestException("private-url") for _ in range(3)] + [self.unavailable()]
         self.assertFalse(self.simulate_batch(2))
         self.assertEqual(api.call_count, 4)
-        self.assertEqual(self.now, 60)
+        self.assertEqual(self.now, 25)
         self.assertIn("::warning::库存查询", self.output.getvalue())
         self.assertNotIn("private-url", self.output.getvalue())
         self.d.compute.launch_instance.assert_not_called()
@@ -270,21 +270,21 @@ class LaunchTests(unittest.TestCase):
         calls = []
         def capacity(_):
             calls.append(self.now)
-            if len(calls) <= 2:
+            if len(calls) <= 1:
                 self.now += 31
                 raise oci.exceptions.RequestException(p.http_errors.ReadTimeout())
             return self.unavailable()
         self.d.compute.create_compute_capacity_report.side_effect = capacity
         self.simulate_batch(2)
-        self.assertEqual(calls, [0, 33, 64])
+        self.assertEqual(calls, [0, 31])
         self.d.compute.launch_instance.assert_not_called()
 
-    def test_ambiguous_launch_waits_for_inventory_next_minute(self):
+    def test_ambiguous_launch_waits_for_inventory_next_round(self):
         self.rows = [report_row(p.ARM, 1), report_row(p.MICRO, 0)]
         self.d.compute.launch_instance.side_effect = oci.exceptions.RequestException("private")
         self.d.inventory.side_effect = [list(p.PLAN), list(p.PLAN), None]
         self.assertFalse(self.simulate_batch(2))
-        self.assertEqual(self.now, 60)
+        self.assertEqual(self.now, 25)
         self.d.compute.launch_instance.assert_called_once()
         self.assertIn("实例创建 · RequestException", self.output.getvalue())
         self.assertNotIn("秒后重试", self.output.getvalue())
@@ -295,7 +295,7 @@ class LaunchTests(unittest.TestCase):
         self.simulate_batch(2)
         calls = self.d.compute.launch_instance.call_args_list
         self.assertEqual(len(calls), 2)
-        self.assertEqual(self.now, 70)
+        self.assertEqual(self.now, 35)
         self.assertEqual(calls[0].kwargs["opc_retry_token"], calls[1].kwargs["opc_retry_token"])
         self.assertEqual(self.d.validate_network.call_count, 2)
         self.assertEqual(self.d.compute.create_compute_capacity_report.call_count, 2)
@@ -305,7 +305,7 @@ class LaunchTests(unittest.TestCase):
         with self.assertRaises(p.Guard):
             self.simulate_batch(2)
         self.assertEqual(self.d.inventory.call_count, 6)
-        self.assertEqual(self.now, 67)
+        self.assertEqual(self.now, 32)
         self.d.compute.create_compute_capacity_report.assert_not_called()
         self.d.compute.launch_instance.assert_not_called()
 
@@ -342,8 +342,9 @@ class LaunchTests(unittest.TestCase):
                 self.d.compute.launch_instance.assert_not_called()
 
 
-class MinuteBatchTests(unittest.TestCase):
+class BatchTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(p, "poll_interval", return_value=25))
         self.now = 0
         self.starts = []
         self.enterContext(redirect_stdout(io.StringIO()))
@@ -358,7 +359,7 @@ class MinuteBatchTests(unittest.TestCase):
     def test_complete_exits_without_waiting(self):
         self.check.side_effect = [False, False, True]
         self.assertTrue(p.run_batch(None, "apply"))
-        self.assertEqual(self.now, 120)
+        self.assertEqual(self.now, 50)
         self.assertEqual(self.check.call_count, 3)
 
     def test_no_catch_up_bursts(self):
@@ -368,7 +369,7 @@ class MinuteBatchTests(unittest.TestCase):
             return len(self.starts) == 4
         self.check.side_effect = check
         self.assertTrue(p.run_batch(None, "apply"))
-        self.assertEqual(self.starts, [0, 60, 144, 204])
+        self.assertEqual(self.starts, [0, 25, 109, 134])
 
     def test_manual_check_is_single_pass(self):
         p.run_batch(None, "check")
@@ -383,7 +384,7 @@ class MinuteBatchTests(unittest.TestCase):
     def test_notification_timeout_never_immediately_replayed(self):
         self.check.side_effect = [oci.exceptions.RequestException("private"), True]
         self.assertTrue(p.run_batch(SimpleNamespace(stage="邮件通知"), "apply", 2))
-        self.assertEqual(self.now, 60)
+        self.assertEqual(self.now, 25)
 
     def test_do_not_start_new_round_near_job_timeout(self):
         def slow(*_):

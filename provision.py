@@ -1,5 +1,6 @@
 """Bounded retries for a fixed OCI deployment. No local state or SSH client required."""
 import os
+import random
 import sys
 import hashlib
 import ipaddress
@@ -15,14 +16,15 @@ from oci._vendor.requests import exceptions as http_errors
 from oci.core import models as m
 from notify import Receipts
 from controls import Controls
+from attempts import Journal, Slot, UncertainLaunch, fingerprint
 
 REGION = "ap-singapore-2"
 LOCAL_TIME = timezone(timedelta(hours=8))
 ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
-POLL_SECONDS = 60
-BATCH_SIZE = 60
+POLL_MIN, POLL_MAX = 20, 30
+BATCH_SIZE = 180
 RETRY_DELAYS = (2, 5)
 READ_STAGES = {"网络校验", "实例和磁盘清单", "镜像查询", "库存查询", "订阅查询"}
 BATCH_SECONDS = 61 * 60  # Leave time to finish the last pass before the 65-minute job limit.
@@ -171,6 +173,8 @@ class Deployment:
     trial = None
     stop_at = None
     controls = None
+    journal = None
+    interval = POLL_MIN
     monitor_sizes = False
     single_size_index = None
 
@@ -196,6 +200,7 @@ class Deployment:
         self.block = oci.core.BlockstorageClient(auth, **kw)
         self.net = oci.core.VirtualNetworkClient(auth, **kw)
         self.iam = oci.identity.IdentityClient(auth, **kw)
+        self.limits = oci.limits.LimitsClient(auth, **kw)
         self.scopes = {self.root, self.dest}
         self.children = {self.dest} - {self.root}
         self.trial = TrialDeployment(self)
@@ -324,8 +329,9 @@ class Deployment:
 
     def capacity(self, remaining, log):
         wanted = {s.shape for s in remaining}
+        targets = {sh: self.slot(next(x for x in remaining if x.shape == sh)).domain for sh in wanted}
         query = [m.CreateCapacityReportShapeAvailabilityDetails(
-            instance_shape=sh, instance_shape_config=(
+            instance_shape=sh, fault_domain=targets[sh], instance_shape_config=(
                 m.CapacityReportInstanceShapeConfig(ocpus=self.cpu, memory_in_gbs=self.ram) if sh == ARM else None))
             for sh in sorted(wanted)]
         request = m.CreateComputeCapacityReportDetails(
@@ -337,7 +343,7 @@ class Deployment:
         data = self.compute.create_compute_capacity_report(request).data
         received_ns = time.monotonic_ns()
         # A failed read can be retried. Space successful polls from the latest attempt.
-        self.report_not_before = started + POLL_SECONDS
+        self.report_not_before = started + self.interval
         stamp = datetime.now(LOCAL_TIME).isoformat(timespec="milliseconds")
         log.add(f"收到 OCI 库存报告 {stamp}")
         log.add(f"正式库存查询耗时 {(time.monotonic() - started) * 1000:.1f} ms")
@@ -351,6 +357,7 @@ class Deployment:
                 config = row.instance_shape_config
                 require(config.ocpus in (None, self.cpu) and config.memory_in_gbs in (None, self.ram),
                         "Unexpected A1 report size")
+            require(getattr(row, "fault_domain", None) in (None, targets[shape]), "Unexpected report placement")
             if status == NO_HOST:
                 self.shortages.add(shape)
             require(count is None or (type(count) is int and count >= 0), "Invalid capacity count")
@@ -359,7 +366,7 @@ class Deployment:
             availability = "有余量" if result[shape] else "不可用"
             reported = "未提供" if count is None else count
             size = f" · {self.cpu} 核 {self.ram} GB" if shape == ARM else ""
-            log.add(f"{LABEL[shape]} · {availability} · {status} · OCI 报告数量 {reported}{size}")
+            log.add(f"{LABEL[shape]} · {availability} · {status} · OCI 报告数量 {reported}{size} · {targets[shape] or 'AUTO'}")
         require(set(result) == wanted, "Incomplete capacity report")
         return result, received_ns
 
@@ -374,10 +381,18 @@ class Deployment:
         require(good, "Official compatible Ubuntu Minimal image not found")
         return max(good, key=lambda i:i.time_created).id
 
+    def slot(self, spec):
+        if self.journal is not None:
+            return self.journal.slots[spec.name]
+        if not hasattr(self, "_slots"):
+            self._slots = {}
+        return self._slots.setdefault(spec.name, Slot())
+
     def prepare(self, spec, image):
         cfg = m.LaunchInstanceShapeConfigDetails(ocpus=self.cpu, memory_in_gbs=self.ram) if spec.shape == ARM else None
         details = m.LaunchInstanceDetails(
             availability_domain=self.ad, compartment_id=self.dest, display_name=spec.name,
+            fault_domain=self.slot(spec).domain,
             shape=spec.shape, shape_config=cfg, metadata={"ssh_authorized_keys":key(spec)},
             source_details=m.InstanceSourceViaImageDetails(source_type="image", image_id=image,
                             boot_volume_size_in_gbs=spec.gb, boot_volume_vpus_per_gb=BOOT_VPUS_PER_GB),
@@ -385,34 +400,108 @@ class Deployment:
         # An image refresh must not give an ambiguous launch a second identity.
         size = f"{self.cpu}/{self.ram}" if cfg else "micro"
         retry = hashlib.sha256(f"{self.dest}/{spec.name}/{spec.shape}/{size}".encode()).hexdigest()
-        return details, retry
+        return details, self.slot(spec).token(retry)
+
+    @staticmethod
+    def diagnostic(exc):
+        # Never print user/API strings or raw response objects on the public runner.
+        code = getattr(exc, "code", None)
+        allowed = {"InternalError", "LimitExceeded", "QuotaExceeded", "TooManyRequests",
+                   "NotAuthorizedOrNotFound", "NotAuthenticated", "InvalidParameter",
+                   "InvalidRequest", "InvalidParameterValue", "IncorrectState", "Conflict",
+                   "ServiceUnavailable", "OutOfHostCapacity", "NotAuthorized", "OutOfCapacity"}
+        status = getattr(exc, "status", None)
+        rid = next((str(v) for k,v in (getattr(exc, "headers", {}) or {}).items()
+                    if str(k).lower() == "opc-request-id"), "")
+        tag = hashlib.sha256(rid.encode()).hexdigest()[:12] if rid else "n/a"
+        return (f"HTTP {status if type(status) is int else 'n/a'} · "
+                f"{code if code in allowed else transient_reason(exc) or 'Other'} · 请求摘要 {tag}")
+
+    def verify_quota(self, spec, log):
+        """Compare the requested size with live AD limits and verified inventory."""
+        if spec.shape == ARM:
+            required = [("compute", "standard-a1-core-count", self.cpu),
+                        ("compute", "standard-a1-memory-count", self.ram)]
+        else:
+            required = [("compute", "standard-e2-micro-core-count", 1)]
+        required.append(("block-storage", "total-storage-gb", spec.gb))
+        ok = True
+        for service, name, need in required:
+            try:
+                info = self.limits.get_resource_availability(
+                    service, name, self.dest, availability_domain=self.ad).data
+            except oci.exceptions.ServiceError as exc:
+                if exc.status == 429:
+                    raise
+                log.add(f"配额复核失败 · {name} · {self.diagnostic(exc)}")
+                return False
+            left = info.available
+            if type(left) not in (int, float):
+                return False
+            log.add(f"配额复核 · {name} · 剩余 {left} · 需要 {need}")
+            ok = ok and left >= need
+        return ok
 
     def launch(self, spec, prepared, received_ns, log):
-        # The capacity call may have started before the deadline and returned after it.
+        details, retry = prepared
+        slot = self.slot(spec)
+        domain = details.fault_domain or "AUTO"
+        number = slot.generation
+        replay = bool(slot.since)
         if self.expired():
             log.add("临时 ARM 创建窗口已关闭，未提交。")
             return False
-        details, retry = prepared
+        if not hasattr(self, "quota_errors"):
+            self.quota_errors = {}
+        slot.plan(fingerprint(oci.util.to_dict(details), retry))
+        if self.controls:
+            self.controls.submitted = True
         outcome = "请求未确认"
+        diagnostic = ""
+        ended_ns = None
+        if self.journal:
+            require(self.journal.opened, "Unarmed launch")
         started_ns = time.monotonic_ns()
         try:
             self.compute.launch_instance(details, opc_retry_token=retry)
             outcome = "请求已受理，等待启动验证"
             return True
         except oci.exceptions.ServiceError as ex:
+            ended_ns = time.monotonic_ns()
+            diagnostic = self.diagnostic(ex)
             if ex.status == 429:
                 outcome = "OCI 限流"
                 raise
             if no_host(ex):
+                self.quota_errors.pop(spec.name, None)
+                slot.rejected()
                 outcome = "创建时主机容量不足 (OUT_OF_HOST_CAPACITY)"
                 return False
-            outcome = "OCI 拒绝请求"
+            if ex.code in ("LimitExceeded", "QuotaExceeded") and ex.status in (400, 403, 409):
+                outcome = "OCI 配额不足"
+                self.quota_errors[spec.name] = self.quota_errors.get(spec.name, 0) + 1
+                if not replay:
+                    slot.settled()
+                self.stage = "配额复核"
+                room = self.verify_quota(spec, log)
+                if not room or self.quota_errors[spec.name] > 3:
+                    log.add(f"::warning::{spec.name} 配额不足或待核实，本批暂停该规格。")
+                    self.quota_errors[spec.name] = 4
+                else:
+                    log.add(f"{spec.name} · 配额仍有余量，下轮重新核验 · {self.quota_errors[spec.name]}/3")
+                self.stage = "实例创建"
+                return False
+            outcome = "OCI 拒绝请求或结果不明"
+            raise
+        except (http_errors.RequestException, TimeoutError, ConnectionError) as ex:
+            diagnostic = self.diagnostic(ex)
             raise
         finally:
-            elapsed = (time.monotonic_ns() - started_ns) / 1e6
+            elapsed = ((ended_ns or time.monotonic_ns()) - started_ns) / 1e6
             delay = (started_ns - received_ns) / 1e6
             log.add(f"{LABEL[spec.shape]} · {spec.name} · {outcome} · "
-                    f"收到报告至调用 SDK {delay:.3f} ms · SDK 请求耗时 {elapsed:.1f} ms")
+                    f"{domain} · 第 {number+1} 组 · {'原令牌复核' if replay else '首次提交'} · "
+                    f"收到报告至调用 SDK {delay:.3f} ms · SDK 请求耗时 {elapsed:.1f} ms · {diagnostic}")
 
     def expired(self):
         return self.stop_at is not None and time.time() >= self.stop_at
@@ -457,47 +546,52 @@ class Deployment:
             return False
         log = RunLog()
         launched = []
-        probe = None
+        if create and self.journal:
+            self.journal.begin()
         try:
             self.stage = "库存查询"
             available, received_ns = self.capacity(remaining, log)
             if not create:
                 log.add("只读检查 · 未提交创建请求")
-            elif any(available.values()):
-                # No additional API, disk I/O or sleep before a normal launch.
-                self.stage = "实例创建"
-                for spec in remaining:
-                    if available[spec.shape] <= 0:
-                        continue
-                    if self.launch(spec, prepared[spec], received_ns, log):
-                        available[spec.shape] -= 1
-                        launched.append(spec)
-                    else:
-                        available[spec.shape] = 0
-            elif self.controls and self.controls.eligible() and self.shortages:
-                # Only a complete explicit no-host result can trigger a trial.
-                # Never use the comparison sizes or retry a failed normal launch.
+                if getattr(self, "limits", None) is not None:
+                    self.stage = "配额复核"
+                    for shape in sorted(available):
+                        spec = next(s for s in remaining if s.shape == shape)
+                        if not self.verify_quota(spec, log):
+                            log.add("::warning::剩余配额不足或无法核实，请检查权限和已用资源。")
+            else:
                 candidates = {}
                 for spec in remaining:
                     if spec.shape in self.shortages:
-                        candidates.setdefault("arm" if spec.shape == ARM else "amd", spec)
-                self.stage = "缺货验证记录"
-                probe = self.controls.reserve(candidates)
-                if probe:
-                    log.add(f"缺货验证 · 第 {len(self.controls.probes)}/4 次 · {probe.name}")
-                    self.stage = "实例创建"
-                    if self.launch(probe, prepared[probe], received_ns, log):
-                        launched.append(probe)
-            else:
-                log.add("本轮无可提交的正式库存，未追加创建。")
+                        candidates.setdefault(spec.shape, spec)
+                probe = self.controls.direct(list(candidates.values())) if self.controls else None
+                targets = {}
+                self.stage = "实例创建"
+                for spec in remaining:
+                    if getattr(self, "quota_errors", {}).get(spec.name, 0) > 3:
+                        available[spec.shape] = 0
+                        continue
+                    fd = self.slot(spec).domain
+                    if targets.setdefault(spec.shape, fd) != fd:
+                        continue
+                    if spec == probe:
+                        log.add(f"缺货直试 · {spec.name} · {fd or 'AUTO'}")
+                    elif available[spec.shape] <= 0:
+                        continue
+                    if self.launch(spec, prepared[spec], received_ns, log):
+                        if self.journal:
+                            self.journal.inflight = True
+                        launched.append(spec)
+                        available[spec.shape] = max(0, available[spec.shape] - 1)
+                    else:
+                        available[spec.shape] = 0
         finally:
             log.flush()
-            # Keep the capacity-to-launch path free of GitHub calls. Save earlier
-            # successes even if a later request failed or was throttled.
             for spec in launched:
                 self.ledger.accept(spec)
-        if probe:
-            self.controls.finish()
+                self.slot(spec).settled()
+            if self.journal:
+                self.journal.inflight = False
         if launched:
             self.stage = "启动后核验"
             time.sleep(10)
@@ -523,6 +617,7 @@ class TrialDeployment(Deployment):
         self.dest = secret("OCI_TRIAL_COMPARTMENT")
         require(self.dest not in owner.scopes, "Extra compartment must be separate")
         self.scopes = {self.dest}
+        self.limits = getattr(owner, "limits", None)
         self.children = owner.children
         self.stop_at = int(secret("OCI_TRIAL_UNTIL"))
         require(self.stop_at > 0, "Invalid extra launch cutoff")
@@ -534,7 +629,7 @@ class TrialDeployment(Deployment):
         self.ledger = LaunchLedger(self.dest, owner.control_receipts, self.plan)
         self.done_key = "completed/" + self.ledger.markers[EXTRA].split("/")[-1]
         self.finished = False
-        # No out-of-capacity probes, separate from the primary comparison report.
+        # The live runner supplies shared throttling and a separate placement cursor.
         self.controls = None
         self.monitor_sizes = False
 
@@ -603,8 +698,12 @@ def read_switch(deployment, mode, deadline):
                 history = receipts.delivered()
                 deployment.controls = Controls(receipts, history, mode == "apply")
                 deployment.ledger.restore(history)
+                if mode == "apply":
+                    deployment.journal = Journal(receipts, [s.name for s in (*PLAN, EXTRA)], history)
                 if getattr(deployment, "trial", None) is not None:
                     deployment.trial.ledger.restore(history)
+                    deployment.trial.controls = deployment.controls
+                    deployment.trial.journal = deployment.journal
                     deployment.trial.finished = deployment.trial.done_key in history
             return True
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
@@ -619,6 +718,19 @@ def read_switch(deployment, mode, deadline):
 
 
 def run_batch(deployment, mode, passes=BATCH_SIZE):
+    try:
+        return _batch(deployment, mode, passes)
+    finally:
+        journal = getattr(deployment, "journal", None)
+        if mode == "apply" and journal is not None:
+            journal.seal()
+
+
+def poll_interval():
+    return random.randint(POLL_MIN, POLL_MAX)
+
+
+def _batch(deployment, mode, passes):
     if mode != "apply":
         passes = 1
     deadline = time.monotonic()
@@ -629,8 +741,13 @@ def run_batch(deployment, mode, passes=BATCH_SIZE):
             print("Batch time budget reached. Leaving remaining checks to the next run.")
             break
         wait_until(deadline)
-        deadline = time.monotonic() + POLL_SECONDS
-        print(f"第 {number}/{passes} 轮 · {datetime.now(LOCAL_TIME).isoformat(timespec='seconds')}",
+        interval = poll_interval()
+        if deployment is not None:
+            deployment.interval = interval
+            if getattr(deployment, "trial", None) is not None:
+                deployment.trial.interval = interval
+        deadline = time.monotonic() + interval
+        print(f"第 {number}/{passes} 轮 · {datetime.now(LOCAL_TIME).isoformat(timespec='seconds')} · 目标间隔 {interval} 秒",
               flush=True)
         for attempt in range(len(RETRY_DELAYS) + 1):
             active = read_switch(deployment, mode, min(deadline, cutoff))
@@ -646,7 +763,7 @@ def run_batch(deployment, mode, passes=BATCH_SIZE):
                     print(f"OCI 限流等待剩余 {wait} 秒，本轮不访问 OCI。")
                     completed_passes += 1
                     break
-                controls.begin()
+                controls.submitted = False
             start = time.monotonic()
             try:
                 complete = reconcile(deployment, mode)
@@ -658,8 +775,6 @@ def run_batch(deployment, mode, passes=BATCH_SIZE):
                         controls.throttle(exc.headers)
                         completed_passes += 1
                         break
-                    if deployment.stage == "实例创建" or status in (401, 403, 404):
-                        controls.pause()
                 reason = transient_reason(exc)
                 if not reason:
                     raise
@@ -668,7 +783,8 @@ def run_batch(deployment, mode, passes=BATCH_SIZE):
                 info = f"{stage} · {reason} · 本次检查耗时 {now-start:.1f}s"
                 # Never blindly repeat a launch or a message with an unknown outcome.
                 # Every read retry starts with fresh network and inventory checks.
-                if stage in READ_STAGES and attempt < len(RETRY_DELAYS):
+                if (stage in READ_STAGES and attempt < len(RETRY_DELAYS)
+                        and not getattr(controls, "submitted", False)):
                     delay = RETRY_DELAYS[attempt]
                     if now + delay < min(deadline, cutoff):
                         print(f"{info} · {delay} 秒后重试 {attempt+1}/{len(RETRY_DELAYS)}", flush=True)
@@ -693,18 +809,19 @@ if __name__ == "__main__":
         mode = os.environ.get("MODE", "check")
         print(f"Primary target: 1 ARM {ARM_OCPUS} OCPUs / {ARM_MEMORY_GB} GB, 2 AMD Micro, "
               f"200 GB total storage, {BOOT_VPUS_PER_GB} VPU/GB per boot volume (potential charges).")
-        completed = run_batch(Deployment(), mode, 1 if os.getenv("SINGLE_PASS") == "true" else BATCH_SIZE)
+        passes = {"apply-once": 1, "apply-sample": 8}.get(os.getenv("RUN_LENGTH"), BATCH_SIZE)
+        completed = run_batch(Deployment(), mode, passes)
         if completed and mode == "apply":
             with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
                 out.write("complete=true\n")
-    except Guard as ex:
+    except (Guard, UncertainLaunch) as ex:
         print("Safety check:", ex)
         sys.exit(1)
     except oci.exceptions.ServiceError as ex:
         if ex.status == 429:
             print("OCI rate limit. Ending this batch without further retries.")
             sys.exit(0)
-        print("OCI error", ex.status, ex.code, getattr(ex, "operation_name", ""))
+        print("OCI error", Deployment.diagnostic(ex))
         sys.exit(1)
     except Exception as ex:
         print("Unexpected failure:", type(ex).__name__)
