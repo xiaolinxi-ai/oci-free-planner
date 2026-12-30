@@ -87,6 +87,40 @@ class TemporarySlot(unittest.TestCase):
         with self.assertRaises(p.Guard):self.t.run(True)
         self.submit.assert_not_called()
 
+    def test_failed_group_read_blocks_all_following_checks(self):
+        self.t.block.list_volumes.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            self.t.run(True)
+        self.t.block.list_boot_volumes.assert_not_called()
+        self.capacity.assert_not_called()
+        self.submit.assert_not_called()
+
+    def test_inventory_checks_every_compartment_and_page_before_launch(self):
+        t = self.t
+        t.scopes = {"extra", "root"}
+        t.block.list_volumes.side_effect = [
+            page([]), N(data=[], next_page="next"), page([N(lifecycle_state="AVAILABLE")])]
+        with self.assertRaisesRegex(p.Guard, "Extra block storage"):
+            t.run(True)
+        self.assertEqual([c.kwargs["compartment_id"] for c in t.compute.list_instances.call_args_list],
+                         ["extra", "root"])
+        t.iam.list_compartments.assert_called_once()
+        self.assertEqual(t.block.list_volumes.call_args.kwargs["page"], "next")
+        self.capacity.assert_not_called()
+        self.submit.assert_not_called()
+
+    def test_only_cache_successful_mail_receipts_until_inventory_changes(self):
+        self.owner.ready = {"first": ("vm", "ip")}
+        self.t.finished = True
+        with patch("notify.Mailer") as mail:
+            mail.return_value.send.side_effect = [False, True, True]
+            for _ in range(3):
+                p.reconcile(self.owner, "apply")
+            self.assertEqual(mail.return_value.send.call_count, 2)
+            self.owner.ready["second"] = ("vm2", "ip2")
+            p.reconcile(self.owner, "apply")
+            self.assertEqual(mail.return_value.send.call_count, 3)
+
     def test_only_primary_continues_after_notification(self):
         self.t.run=Mock(return_value=True)
         self.t.ready={'trial':(p.EXTRA.name,'example')}

@@ -51,10 +51,26 @@ class ControlTests(unittest.TestCase):
         self.restore().throttle({})
         self.assertEqual(self.restore().cooling(), 600)
         self.now += 600
-        self.restore().recovered()
+        slow = self.restore()
+        for _ in range(9):
+            slow.recovered()
+        self.assertEqual(self.restore().level, 2)
+        slow.recovered()
         self.assertEqual(self.restore().level, 0)
         self.restore().throttle({})
         self.assertEqual(self.restore().cooling(), 300)
+
+    def test_repeated_throttles_during_recovery_escalate_and_cap(self):
+        for delay in (300, 600, 1200, 2400, 4800, 4800):
+            self.live.throttle({})
+            self.assertEqual(self.restore().cooling(), delay)
+            self.assertEqual(self.live.clean_passes, 0)
+            self.now += delay
+            for _ in range(9):
+                self.live.recovered()
+            self.assertGreater(self.live.level, 0)
+        self.live.throttle({"Retry-After": "7200"})
+        self.assertEqual(self.restore().cooling(), 7200)
 
     def test_date_or_missing_retry_after(self):
         self.assertEqual(retry_after({"retry-after":"Thu, 01 Jan 1970 00:15:00 GMT"}, 30),870)
@@ -156,7 +172,7 @@ class LivePathTests(unittest.TestCase):
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(3,[True,err,err,err,True])
         self.assertEqual(self.report.call_count,2)
-        self.assertEqual(self.base.now,50)
+        self.assertEqual(self.base.now,24)
         self.assertIn("跳过本轮",self.base.output.getvalue())
 
     def test_disabled_during_retry(self):
@@ -174,12 +190,41 @@ class LivePathTests(unittest.TestCase):
     def test_429_delays_following_passes_across_restart(self):
         self.submit.side_effect = oci.exceptions.ServiceError(429,"TooManyRequests",{"Retry-After":"570"},"private")
         self.base.simulate_batch(2)
+        self.submit.assert_called_once()
         self.d.controls = None
+        starts = []
+        def reject(*args, **kwargs):
+            starts.append((self.base.now, self.d.interval))
+            raise empty_response()
+        self.submit.side_effect = reject
+        self.base.simulate_batch(36)
+        self.assertEqual(starts, [(576 + i * 24, 24) for i in range(10)] + [(816, 12), (828, 12)])
+        self.assertEqual(self.report.call_count, 13)
+        self.assertEqual(self.d.controls.level, 0)
+        self.assertEqual(self.submit.call_args_list[0].kwargs, self.submit.call_args_list[1].kwargs)
+
+    def test_network_read_429_stops_both_plans_and_restores_slow_cadence(self):
+        self.d.trial = Mock(finished=False, ready={}, done_key="trial")
+        self.d.trial.run.return_value = False
+        self.d.validate_network.side_effect = oci.exceptions.ServiceError(429, "TooManyRequests", {}, "")
+        self.base.simulate_batch(3)
+        self.d.validate_network.assert_called_once()
+        self.d.trial.run.assert_not_called()
+        self.submit.assert_not_called()
+        self.d.validate_network.side_effect = None
         self.submit.side_effect = empty_response()
-        self.base.simulate_batch(24)
-        self.assertEqual(self.report.call_count,2)
-        self.assertEqual(self.d.controls.level,0)
-        self.assertEqual(self.submit.call_count,2)
+        self.d.controls = None
+        self.base.simulate_batch(14)
+        self.d.trial.run.assert_called_once()
+        self.assertEqual((self.d.interval, self.d.trial.interval), (24, 24))
+        self.assertEqual(self.d.controls.level, 1)
+
+    def test_slowest_retry_after_wins_over_other_inventory_errors(self):
+        failures = [TimeoutError(), oci.exceptions.ServiceError(429, "TooManyRequests", {"Retry-After": "360"}, ""),
+                    oci.exceptions.ServiceError(429, "TooManyRequests", {"Retry-After": "720"}, "")]
+        with self.assertRaises(oci.exceptions.ServiceError) as ctx:
+            p.inventory_group(*[(Mock(side_effect=err), {}) for err in failures])
+        self.assertIs(ctx.exception, failures[-1])
 
     def observations(self):
         data = []

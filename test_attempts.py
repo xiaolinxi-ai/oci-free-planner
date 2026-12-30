@@ -64,9 +64,9 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(slot.generation, 0)
 
     def test_random_schedule_bounds(self):
-        with patch.object(p.random, "randint", side_effect=[20,30]) as rng:
-            self.assertEqual([p.poll_interval(),p.poll_interval()], [20,30])
-            rng.assert_called_with(20,30)
+        with patch.object(p.random, "randint", side_effect=[10,15]) as rng:
+            self.assertEqual([p.poll_interval(),p.poll_interval()], [10,15])
+            rng.assert_called_with(10,15)
 
 
 class PlacementTests(unittest.TestCase):

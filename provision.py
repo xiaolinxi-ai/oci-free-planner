@@ -7,6 +7,7 @@ import ipaddress
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +16,7 @@ import oci
 from oci._vendor.requests import exceptions as http_errors
 from oci.core import models as m
 from notify import Receipts
-from controls import Controls
+from controls import Controls, retry_after
 from attempts import Journal, Slot, UncertainLaunch, fingerprint
 
 REGION = "ap-singapore-2"
@@ -23,8 +24,8 @@ LOCAL_TIME = timezone(timedelta(hours=8))
 ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
-POLL_MIN, POLL_MAX = 20, 30
-BATCH_SIZE = 180
+POLL_MIN, POLL_MAX = 10, 15
+BATCH_SIZE = 360
 RETRY_DELAYS = (2, 5)
 READ_STAGES = {"网络校验", "实例和磁盘清单", "镜像查询", "库存查询", "订阅查询"}
 BATCH_SECONDS = 61 * 60  # Leave time to finish the last pass before the 65-minute job limit.
@@ -126,6 +127,20 @@ def rows(method, **args):
             return [x for x in data if x.lifecycle_state not in ("TERMINATED", "DELETED")]
         args["page"] = page.next_page
 
+
+def inventory_group(*queries):
+    """Overlap independent reads only. Never share an SDK client between workers."""
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pending = [pool.submit(rows, method, **args) for method, args in queries]
+    # All reads have settled. A concurrent failure must not hide a 429.
+    limited = [err for task in pending if isinstance(err := task.exception(), oci.exceptions.ServiceError)
+               and err.status == 429]
+    if limited:
+        now = time.time()
+        raise max(limited, key=lambda err: retry_after(err.headers, now))
+    return [task.result() for task in pending]
+
+
 def secret(k):
     v = os.environ.get(k, "").strip()
     require(v, "Missing Actions secret: " + k)
@@ -220,12 +235,18 @@ class Deployment:
     def inventory(self):
         # No changes outside this deployment. Refuse to guess what else is consuming Free Tier.
         self.ready = {}
-        children = rows(self.iam.list_compartments, compartment_id=self.root,
-                        compartment_id_in_subtree=True, access_level="ANY")
-        require({c.id for c in children} == self.children, "Compartment layout changed")
         vms, disks, volumes = {}, {}, {}
-        for comp in sorted(self.scopes):
-            for vm in rows(self.compute.list_instances, compartment_id=comp):
+        for index, comp in enumerate(sorted(self.scopes)):
+            queries = [(self.compute.list_instances, dict(compartment_id=comp)),
+                       (self.block.list_volumes, dict(compartment_id=comp))]
+            if index == 0:
+                queries.append((self.iam.list_compartments, dict(
+                    compartment_id=self.root, compartment_id_in_subtree=True, access_level="ANY")))
+            instances, extra_volumes, *layout = inventory_group(*queries)
+            if index == 0:
+                require({c.id for c in layout[0]} == self.children, "Compartment layout changed")
+            require(not extra_volumes, "Extra block storage")
+            for vm in instances:
                 n = vm.display_name
                 require(n in self.by_name and n not in vms and comp == self.dest, "Unexpected compute usage")
                 spec = self.by_name[n]
@@ -239,7 +260,6 @@ class Deployment:
                 if vm.lifecycle_state == "RUNNING":
                     require(metadata.get("ssh_authorized_keys", "").split()[:2] == key(spec).split()[:2], "SSH key drift")
                 vms[n] = vm
-            require(not rows(self.block.list_volumes, compartment_id=comp), "Extra block storage")
             for d in rows(self.block.list_boot_volumes, availability_domain=self.ad, compartment_id=comp):
                 require(comp == self.dest and d.lifecycle_state in ("AVAILABLE", "PROVISIONING", "RESTORING"),
                         "Unrelated boot storage")
@@ -640,9 +660,15 @@ def reconcile(deployment, mode):
     complete = deployment.run(mode == "apply")
     sent = False
     if mode == "apply" and deployment.ready:
-        deployment.stage = "邮件通知"
-        auth, options = deployment.mail_options
-        sent = Mailer(auth, **options).send(deployment.ready)
+        # Avoid reading the entire GitHub history every 10 seconds once the
+        # same set of running VMs has confirmed, durable notification receipts.
+        sent = deployment.ready == getattr(deployment, "notified", None)
+        if not sent:
+            deployment.stage = "邮件通知"
+            auth, options = deployment.mail_options
+            sent = Mailer(auth, **options).send(deployment.ready)
+            if sent:
+                deployment.notified = deployment.ready.copy()
     if mode == "check":
         deployment.stage = "订阅查询"
         auth, options = deployment.mail_options
@@ -741,14 +767,10 @@ def _batch(deployment, mode, passes):
             print("Batch time budget reached. Leaving remaining checks to the next run.")
             break
         wait_until(deadline)
+        round_start = time.monotonic()
         interval = poll_interval()
-        if deployment is not None:
-            deployment.interval = interval
-            if getattr(deployment, "trial", None) is not None:
-                deployment.trial.interval = interval
-        deadline = time.monotonic() + interval
-        print(f"第 {number}/{passes} 轮 · {datetime.now(LOCAL_TIME).isoformat(timespec='seconds')} · 目标间隔 {interval} 秒",
-              flush=True)
+        stamp = datetime.now(LOCAL_TIME).isoformat(timespec="seconds")
+        deadline = round_start + interval
         for attempt in range(len(RETRY_DELAYS) + 1):
             active = read_switch(deployment, mode, min(deadline, cutoff))
             if active is None:
@@ -757,6 +779,18 @@ def _batch(deployment, mode, passes):
                 print("Workflow disabled. Ending this batch.")
                 return False
             controls = getattr(deployment, "controls", None)
+            if attempt == 0:
+                # read_switch restores any cross-run throttle before the first poll.
+                slow = bool(controls and controls.level)
+                if slow:
+                    interval *= 2
+                    deadline = round_start + interval
+                if deployment is not None:
+                    deployment.interval = interval
+                    if getattr(deployment, "trial", None) is not None:
+                        deployment.trial.interval = interval
+                print(f"第 {number}/{passes} 轮 · {stamp} · 目标间隔 {interval} 秒"
+                      + (" · OCI 降频" if slow else ""), flush=True)
             if controls:
                 wait = controls.cooling()
                 if wait:

@@ -5,6 +5,7 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 
 PREFIX = "poll/v1/"
+RECOVERY_PASSES = 10
 
 
 def retry_after(headers, now):
@@ -31,6 +32,7 @@ class Controls:
         self.live = live
         self.turn = 0
         self.level = self.until = 0
+        self.clean_passes = 0
         for marker in history:
             if not marker.startswith(PREFIX):
                 continue
@@ -70,10 +72,17 @@ class Controls:
         until = math.ceil(now) + delay
         self.record(f"limit/{until}/{level}")
         self.level, self.until = level, until
+        self.clean_passes = 0
         print(f"::warning::OCI 429 · 全部请求退避 {delay} 秒 · 第 {level} 级", flush=True)
 
     def recovered(self):
+        # A fresh runner inherits the limit marker and starts this probation
+        # again. Only clear the durable marker after sustained recovery.
         if self.live and self.level and not self.cooling():
+            self.clean_passes += 1
+            if self.clean_passes < RECOVERY_PASSES:
+                print(f"OCI 降频观察 · 已完成 {self.clean_passes}/{RECOVERY_PASSES} 轮")
+                return
             self.record(f"recovered/{self.until}")
-            self.level = self.until = 0
-            print("OCI 完整检查恢复正常，已重置退避。")
+            self.level = self.until = self.clean_passes = 0
+            print("OCI 降频观察结束，下一轮恢复正常间隔。")

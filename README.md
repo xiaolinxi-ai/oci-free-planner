@@ -1,6 +1,6 @@
 # OCI free instance plan
 
-A small infrastructure deployment for Singapore West. It targets a new pass every 20–30 seconds and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs are verified, OCI has accepted their notifications and the extra launch is complete or its window has closed.
+A small infrastructure deployment for Singapore West. It targets a new pass every 10–15 seconds and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs are verified, OCI has accepted their notifications and the extra launch is complete or its window has closed.
 
 | Shape | Quantity | Configuration | Boot disk per VM |
 | --- | ---: | --- | ---: |
@@ -25,7 +25,7 @@ It refuses unexpected resource usage, waits on in-progress launches and pauses O
 
 The workflow runs the offline tests before loading production secrets. Run them locally with `python -m unittest` on Python 3.12 with the pinned OCI SDK installed.
 
-Each pass checks the network, existing instances, boot volumes and durable launch receipts. The two compartments have independent limits. Images are cached for the batch and inventory is checked again after resolving an image. The planner prepares each request before asking about availability. Requests run sequentially.
+Each pass checks the network, existing instances, boot volumes and durable launch receipts. The two compartments have independent limits. Images are cached for the batch and inventory is checked again after resolving an image. The planner prepares each request before asking about availability. Up to three independent inventory reads overlap, using separate Compute, Block Storage and Identity clients. A failed read blocks launches, and a 429 on any of these reads takes priority. All launch requests remain sequential.
 
 An available shape gets at most the reported number of attempts. A missing count permits one. A complete report that explicitly says OUT_OF_HOST_CAPACITY permits one controlled direct attempt per compartment. If both primary shapes lack capacity, the planner alternates A1 and AMD. It never submits on invalid reports, unsupported hardware or failed inventory reads. The observation-only comparison of 1/6, 2/12 and 3/18 does not select the configuration of any launch.
 
@@ -35,11 +35,11 @@ For LimitExceeded or QuotaExceeded the operator reads the relevant CPU, memory a
 
 ## Timing and recovery
 
-Each production pass picks an interval from 20 through 30 seconds. It uses a monotonic clock, serial calls, no catch-up bursts and a 61-minute budget of at most 180 passes. Workload, throttling, startup and queuing can lengthen intervals. A separate delayed job queues one successor after ten minutes. Hourly scheduling remains a fallback. The production concurrency group allows only one running job with one pending successor. The reconcile job runs even while the delayed job shows Waiting.
+Each production pass picks an interval from 10 through 15 seconds between round starts. This is a target for the combined plan. A specific shape can be attempted less often. It uses a monotonic clock, serial calls, no catch-up bursts and a 61-minute budget of at most 360 passes. Workload, throttling, startup and queuing can lengthen intervals. A separate delayed job queues one successor after ten minutes. Hourly scheduling remains a fallback. The production concurrency group allows only one running job with one pending successor. The reconcile job runs even while the delayed job shows Waiting.
 
 Read-only mode `check` runs once and checks quota visibility. When armed, `apply-once` runs one live pass and `apply-sample` runs up to eight. Neither queues its own successor. Use `apply` for sustained operation or `resume` for a delayed restart. Disabling the workflow stops future passes.
 
-Eligible read failures before any submission can be retried after 2 and 5 seconds within the current pass. After a launch attempt, the next pass starts with fresh inventory. HTTP 429 pauses all submissions for 5, 10, 20, 40 and up to 80 minutes on repeated throttling, or longer if the service requests it. Shared cooldowns persist in the original poll/v1 receipts. The previous first-hour trial has ended.
+Eligible read failures before any submission can be retried after 2 and 5 seconds within the current pass. After a launch attempt, the next pass starts with fresh inventory. An OCI HTTP 429 stops the pass. Both compartments pause OCI requests for 5, 10, 20, 40 and up to 80 minutes on repeated throttling, or longer if Retry-After requests it. After the pause the planner doubles the normal interval to 20–30 seconds for ten completed passes before returning to full speed. Another 429 during this period escalates the cooldown. A capacity rejection alone does not trigger throttling. Shared cooldowns persist in the original poll/v1 receipts. If a batch ends during recovery the next runner repeats the ten slower passes.
 
 ## Preventing duplicate launches
 
@@ -51,4 +51,4 @@ Each live batch opens a journal on the receipt revision before submitting. It sa
 
 Each verified instance gets a separate OCI Notifications email with its name and public IPv4 address. Only a single matching, confirmed email subscription is accepted. Pending confirmation does not block provisioning. The next run checks again and sends outstanding notifications for ready instances.
 
-An opaque commit status on a fixed revision records each accepted message across runs. The status contains no IP address, email address or resource identifier. Acceptance by OCI does not guarantee inbox delivery. A crash between publication and recording a receipt can result in a duplicate. The workflow does not need mailbox access.
+An opaque commit status on a fixed revision records each accepted message across runs. After confirming those receipts, a runner skips repeated notification lookups for the same set of ready primary VMs. The status contains no IP address, email address or resource identifier. Acceptance by OCI does not guarantee inbox delivery. A crash between publication and recording a receipt can result in a duplicate. The workflow does not need mailbox access.
