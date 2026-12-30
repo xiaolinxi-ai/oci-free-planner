@@ -15,7 +15,7 @@ class TemporarySlot(unittest.TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
         env={s.key_env:'ssh-ed25519 '+chr(65+i)*68 for i,s in enumerate((*p.PLAN,p.EXTRA))}
-        env.update(OCI_TRIAL_COMPARTMENT='extra', OCI_TRIAL_UNTIL='10000')
+        env.update(GITHUB_STEP_SUMMARY='', OCI_TRIAL_COMPARTMENT='extra', OCI_TRIAL_UNTIL='10000')
         self.enterContext(patch.dict(os.environ,env))
         self.now=self.enterContext(patch.object(p.time,'time',return_value=9000))
         self.enterContext(patch.object(p.time,'sleep'))

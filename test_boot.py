@@ -19,6 +19,7 @@ def page(*items):
 
 class InPlace(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, GITHUB_STEP_SUMMARY=""))
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         self.clock = self.enterContext(patch.object(p.time, "monotonic", return_value=1000))
         self.enterContext(patch.object(p.time, "sleep"))
