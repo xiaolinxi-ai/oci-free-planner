@@ -22,7 +22,13 @@ class TemporarySlot(unittest.TestCase):
         self.owner=N(root='root',ad='ad',subnet='sn',sl='sl',scopes={'root','main'},children={'main','extra'},
                      compute=Mock(),net=Mock(),block=Mock(),iam=Mock(),images={p.ARM:'img'},
                      control_receipts=Mock(),mail_options=({},{}),run=Mock(return_value=False),ready={})
-        self.t=t=p.TrialDeployment(self.owner)
+        self.owner.dest="main"
+        self.owner.guard_net=Mock()
+        self.owner.validate_network=Mock()
+        self.owner.inventory=Mock(return_value=list(p.PLAN))
+        with patch.object(p.Deployment,"init_readers"):
+            self.t=t=p.TrialDeployment(self.owner)
+        t.compute,t.block,t.net,t.iam=Mock(),Mock(),Mock(),Mock()
         self.owner.trial=t
         self.owner.upgrades=t.upgrades=Mock(alerts=set())
         self.owner.upgrades.check.return_value=True
@@ -130,6 +136,7 @@ class TemporarySlot(unittest.TestCase):
 
     def test_only_primary_continues_after_notification(self):
         self.t.run=Mock(return_value=True)
+        self.t.inventory=Mock(return_value=[])
         self.t.boot_disks["trial"]=Mock()
         self.t.ready={'trial':(p.EXTRA.name,'example')}
         with patch('notify.Mailer') as cls:

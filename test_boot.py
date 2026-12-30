@@ -234,8 +234,12 @@ class InPlace(unittest.TestCase):
 
     def test_trial_cannot_finish_until_verified_even_at_cutoff(self):
         d = self.d
-        with patch.dict(os.environ, OCI_TRIAL_COMPARTMENT="trial", OCI_TRIAL_UNTIL="9999999999"):
+        d.guard_net = Mock()
+        with patch.dict(os.environ, OCI_TRIAL_COMPARTMENT="trial", OCI_TRIAL_UNTIL="9999999999"), \
+             patch.object(p.Deployment, "init_readers"):
             t = d.trial = p.TrialDeployment(d)
+        t.compute, t.block, t.net, t.iam = d.compute, d.block, d.net, d.iam
+        d.inventory = Mock(return_value=list(d.plan))
         t.validate_network = Mock()
         d.run = Mock(return_value=False)
         t.compute.create_compute_capacity_report.return_value.data.shape_availabilities.pop()

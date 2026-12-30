@@ -33,6 +33,7 @@ class LaunchTests(unittest.TestCase):
         self.enterContext(patch.object(p.time, "sleep", side_effect=lambda n: self.events.append(n)))
         self.d = p.Deployment.__new__(p.Deployment)
         self.d.images = {}
+        self.d.ready, self.d.boot_disks = {}, {}
         self.d.report_not_before = 0.0
         self.d.dest, self.d.ad, self.d.subnet = "test", "example", "subnet-placeholder"
         self.receipts = Mock()

@@ -8,6 +8,7 @@ import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,7 +27,8 @@ LOCAL_TIME = timezone(timedelta(hours=8))
 ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
-POLL_MIN, POLL_MAX = 10, 15
+POLL_MIN, POLL_MAX = 8, 10
+OBSERVE_EVERY = 10
 BATCH_SIZE = 360
 RETRY_DELAYS = (2, 5)
 READ_STAGES = {"网络校验", "实例和磁盘清单", "镜像查询", "库存查询", "订阅查询"}
@@ -131,8 +133,13 @@ def rows(method, *, keep_terminal=False, **args):
 
 def inventory_group(*queries):
     """Overlap independent reads only. Never share an SDK client between workers."""
+    return parallel_reads(*(partial(rows, method, **args) for method, args in queries))
+
+
+def parallel_reads(*reads):
+    # All futures finish before the caller can touch any launch or receipt state.
     with ThreadPoolExecutor(max_workers=3) as pool:
-        pending = [pool.submit(rows, method, **args) for method, args in queries]
+        pending = [pool.submit(read) for read in reads]
     # All reads have settled. A concurrent failure must not hide a 429.
     limited = [err for task in pending if isinstance(err := task.exception(), oci.exceptions.ServiceError)
                and err.status == 429]
@@ -211,6 +218,32 @@ class LaunchLedger:
             self.known.add(spec)
 
 
+@dataclass(frozen=True)
+class Snapshot:
+    compartment: str
+    checked_at: float
+    remaining: list | None
+
+
+def snapshot(plan, *, layout=True):
+    remaining = plan.inventory() if layout else plan.inventory(layout=False)
+    return Snapshot(plan.dest, time.monotonic(), remaining)
+
+
+def paired_preflight(owner, trial):
+    # The network and compartment hierarchy are common to the two plans.
+    # All other inventory is local to one reader and is never cached across passes.
+    owner.stage = "实例和磁盘清单"
+    require((owner.root, owner.ad, owner.subnet, owner.sl, owner.children) ==
+            (trial.root, trial.ad, trial.subnet, trial.sl, trial.children)
+            and trial.scopes == {trial.dest} and trial.dest not in owner.scopes,
+            "Plan isolation or network drift")
+    _, primary, extra = parallel_reads(owner.validate_network,
+                                       partial(snapshot, owner),
+                                       partial(snapshot, trial, layout=False))
+    return primary, extra
+
+
 class Deployment:
     plan = PLAN
     by_name = BY_NAME
@@ -222,6 +255,7 @@ class Deployment:
     interval = POLL_MIN
     tombstones = None
     monitor_sizes = False
+    round_number = 0
     single_size_index = None
 
     def __init__(self):
@@ -242,29 +276,34 @@ class Deployment:
         self.ledger = LaunchLedger(self.dest, Receipts())
         self.control_receipts = self.ledger.receipts
         self.monitor_sizes = True
-        self.compute = oci.core.ComputeClient(auth, **kw)
+        self.init_readers(auth, kw)
+        self.guard_net = oci.core.VirtualNetworkClient(auth, **kw)
         self.work = oci.work_requests.WorkRequestClient(auth, **kw)
-        self.block = oci.core.BlockstorageClient(auth, **kw)
-        self.net = oci.core.VirtualNetworkClient(auth, **kw)
-        self.iam = oci.identity.IdentityClient(auth, **kw)
         self.limits = oci.limits.LimitsClient(auth, **kw)
         self.scopes = {self.root, self.dest}
         self.children = {self.dest} - {self.root}
         self.trial = TrialDeployment(self)
         self.children.add(self.trial.dest)
 
+    def init_readers(self, auth, kw):
+        # Each compartment has dedicated SDK sessions for its concurrent reads.
+        self.compute = oci.core.ComputeClient(auth, **kw)
+        self.block = oci.core.BlockstorageClient(auth, **kw)
+        self.net = oci.core.VirtualNetworkClient(auth, **kw)
+        self.iam = oci.identity.IdentityClient(auth, **kw)
+
     def validate_network(self):
-        subnet = self.net.get_subnet(self.subnet).data
+        subnet = self.guard_net.get_subnet(self.subnet).data
         require(subnet.lifecycle_state == "AVAILABLE"
                 and subnet.compartment_id == self.root and subnet.security_list_ids == [self.sl]
                 and subnet.prohibit_public_ip_on_vnic is False, "Subnet drift")
-        rules = self.net.get_security_list(self.sl).data.ingress_security_rules
+        rules = self.guard_net.get_security_list(self.sl).data.ingress_security_rules
         require(len(rules) == 1 and rules[0].protocol == "6"
                 and ipaddress.IPv4Network(rules[0].source).prefixlen == 32, "SSH rule drift")
         ports = rules[0].tcp_options.destination_port_range
         require(ports.min == ports.max == 22, "Unexpected exposed ports")
 
-    def inventory(self):
+    def inventory(self, *, layout=True):
         # No changes outside this deployment. Refuse to guess what else is consuming Free Tier.
         self.ready = {}
         self.boot_disks = {}
@@ -275,12 +314,12 @@ class Deployment:
         for index, comp in enumerate(sorted(self.scopes)):
             queries = [(self.compute.list_instances, dict(compartment_id=comp, keep_terminal=True)),
                        (self.block.list_volumes, dict(compartment_id=comp))]
-            if index == 0:
+            if layout and index == 0:
                 queries.append((self.iam.list_compartments, dict(
                     compartment_id=self.root, compartment_id_in_subtree=True, access_level="ANY")))
-            instances, extra_volumes, *layout = inventory_group(*queries)
-            if index == 0:
-                require({c.id for c in layout[0]} == self.children, "Compartment layout changed")
+            instances, extra_volumes, *compartments = inventory_group(*queries)
+            if layout and index == 0:
+                require({c.id for c in compartments[0]} == self.children, "Compartment layout changed")
             require(not extra_volumes, "Extra block storage")
             for vm in instances:
                 if vm.lifecycle_state in ("TERMINATED", "DELETED"):
@@ -587,10 +626,19 @@ class Deployment:
     def expired(self):
         return self.stop_at is not None and time.time() >= self.stop_at
 
-    def run(self, create):
-        self.ready = {}
-        self.boot_disks = {}
-        complete = self.poll(create)
+    def run(self, create, checked=None):
+        if checked is None:
+            self.stage = "网络校验"
+            self.validate_network()
+            self.stage = "实例和磁盘清单"
+            checked = snapshot(self)
+        else:
+            require(checked.compartment == self.dest, "Wrong inventory compartment")
+            if time.monotonic() - checked.checked_at >= self.interval:
+                # A slow primary launch, receipt or email may outlive the trial read.
+                self.stage = "实例和磁盘清单"
+                checked = snapshot(self)
+        complete = self.poll(create, checked.remaining)
         if create and self.ready:
             # This also covers partial inventory and the immediate post-launch read.
             # Lock all verified VMs before attempting any notification or disk update.
@@ -604,11 +652,7 @@ class Deployment:
                 self.ledger.known.add(spec)
         return complete
 
-    def poll(self, create):
-        self.stage = "网络校验"
-        self.validate_network()
-        self.stage = "实例和磁盘清单"
-        remaining = self.inventory()
+    def poll(self, create, remaining):
         if remaining is None:
             if self.ledger.known is not None:
                 for watch in self.ledger.watches.values():
@@ -696,12 +740,7 @@ class Deployment:
             time.sleep(10)
             return self.inventory() == []
         if self.monitor_sizes and ARM in available:
-            self.stage = "小规格只读监测"
-            extra = RunLog()
-            try:
-                self.observe_sizes(extra)
-            finally:
-                extra.flush()
+            self.sample_due = not create or (self.round_number > 0 and self.round_number % OBSERVE_EVERY == 0)
         return False
 
 
@@ -722,7 +761,8 @@ class TrialDeployment(Deployment):
         self.stop_at = int(secret("OCI_TRIAL_UNTIL"))
         require(self.stop_at > 0, "Invalid extra launch cutoff")
         require(key(EXTRA).split()[1] not in {key(s).split()[1] for s in PLAN}, "Repeated SSH key")
-        self.compute, self.net, self.block, self.iam = owner.compute, owner.net, owner.block, owner.iam
+        self.init_readers(*owner.mail_options)
+        self.guard_net = owner.guard_net
         self.ready = {}
         self.images = owner.images
         self.report_not_before = 0.0
@@ -765,9 +805,28 @@ def finish_ready(owner, deployment):
 
 
 def reconcile(deployment, mode):
+    deployment.sample_due = False
+    done = reconcile_plans(deployment, mode)
+    # Diagnostic sizes never delay a live report or feed a launch decision.
+    if deployment.sample_due:
+        deployment.stage = "小规格只读监测"
+        extra = RunLog()
+        try:
+            deployment.observe_sizes(extra)
+        finally:
+            extra.flush()
+    return done
+
+
+def reconcile_plans(deployment, mode):
     from notify import Mailer
     apply = mode == "apply"
-    complete = deployment.run(apply)
+    trial = deployment.trial
+    if trial is not None and not trial.finished:
+        primary_read, trial_read = paired_preflight(deployment, trial)
+        complete = deployment.run(apply, primary_read)
+    else:
+        complete = deployment.run(apply)
     verified = apply and finish_ready(deployment, deployment)
     if mode == "check":
         deployment.stage = "订阅查询"
@@ -777,12 +836,11 @@ def reconcile(deployment, mode):
         mailer.receipts.delivered()
         print("Email subscription:", "active" if active else "pending confirmation")
     primary_done = complete and verified and len(deployment.ready) == len(PLAN)
-    trial = deployment.trial
     if trial is None or trial.finished:
         return primary_done
     try:
         print(f"独立临时 ARM · 2 核 12 GB · 50 GB · {boot.INITIAL} → {boot.TARGET} VPU/GB")
-        trial_done = trial.run(apply)
+        trial_done = trial.run(apply, trial_read)
         if apply and trial.ready:
             trial_done = finish_ready(deployment, trial) and trial_done
             if trial_done:
@@ -887,6 +945,7 @@ def _batch(deployment, mode, passes):
                     interval *= 2
                     deadline = round_start + interval
                 if deployment is not None:
+                    deployment.round_number = number
                     deployment.interval = interval
                     if getattr(deployment, "trial", None) is not None:
                         deployment.trial.interval = interval

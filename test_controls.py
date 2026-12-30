@@ -209,7 +209,10 @@ class LivePathTests(unittest.TestCase):
         self.assertEqual(self.submit.call_args_list[0].kwargs, self.submit.call_args_list[1].kwargs)
 
     def test_network_read_429_stops_both_plans_and_restores_slow_cadence(self):
-        self.d.trial = Mock(finished=False, ready={}, done_key="trial")
+        self.d.root,self.d.sl,self.d.scopes,self.d.children="root","sl",{"root","test"},{"test","trial"}
+        self.d.trial = Mock(finished=False, ready={}, done_key="trial", root=self.d.root, sl=self.d.sl,
+                            ad=self.d.ad, subnet=self.d.subnet, children=self.d.children,
+                            dest="trial",scopes={"trial"})
         self.d.trial.run.return_value = False
         self.d.validate_network.side_effect = oci.exceptions.ServiceError(429, "TooManyRequests", {}, "")
         self.base.simulate_batch(3)
