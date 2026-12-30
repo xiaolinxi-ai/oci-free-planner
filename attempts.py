@@ -87,9 +87,13 @@ class Journal:
     Serialize writers via workflow concurrency. A runner killed between open and
     seal must never hand an unknown operation to a new token on another runner.
     """
-    def __init__(self, receipts, names, history):
+    def __init__(self, receipts, names, history, *, append_slot=None):
         self.receipts = receipts
         self.names = tuple(names)
+        if append_slot is not None:
+            if not append_slot or append_slot in self.names or len(self.names) != 4:
+                raise UncertainLaunch("Invalid slot extension")
+            self.names += (append_slot,)
         self.opened = False
         self.inflight = False
         starts, ends = set(), {}
@@ -110,6 +114,17 @@ class Journal:
             raise UncertainLaunch("Incomplete batch journal. Check OCI before continuing.")
         self.seq = len(starts) + 1
         encoded = ends[self.seq-1].split("_") if ends else ["0"] * len(self.names)
+        if append_slot is not None:
+            # Upgrade the four existing slots in their original order, once.
+            # A later four-slot record after expansion must never reset slot 5.
+            width = 4
+            for seq in sorted(ends):
+                size = len(ends[seq].split("_"))
+                if size not in (4, 5) or size < width:
+                    raise UncertainLaunch("Invalid slot count transition")
+                width = size
+            if len(encoded) == 4:
+                encoded.append("0")
         if len(encoded) != len(self.names):
             raise UncertainLaunch("Slot count changed")
         self.slots = {name: Slot.decode(value) for name, value in zip(self.names, encoded)}

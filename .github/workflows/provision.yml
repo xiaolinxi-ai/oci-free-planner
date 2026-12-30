@@ -62,6 +62,8 @@ jobs:
           OCI_TRIAL_COMPARTMENT: ${{ secrets.OCI_TRIAL_COMPARTMENT }}
           OCI_TRIAL_UNTIL: ${{ secrets.OCI_TRIAL_UNTIL }}
           SSH_TRIAL: ${{ secrets.SSH_TRIAL }}
+          OCI_TRIAL_TARGET: sg-arm-trial-02
+          SSH_TRIAL_2: ${{ secrets.SSH_TRIAL_2 }}
           SSH_AMD1: ${{ secrets.SSH_AMD1 }}
           SSH_AMD2: ${{ secrets.SSH_AMD2 }}
           OCI_NOTICE_TOPIC: ${{ secrets.OCI_NOTICE_TOPIC }}

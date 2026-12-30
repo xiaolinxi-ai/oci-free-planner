@@ -76,6 +76,7 @@ PLAN = (Spec("sg-arm-01", ARM, 100, "SSH_ARM"),
         Spec("sg-amd-02", MICRO, 50, "SSH_AMD2"))
 BY_NAME = {s.name: s for s in PLAN}
 EXTRA = Spec("sg-arm-trial-01", ARM, 50, "SSH_TRIAL")
+SECOND = Spec("sg-arm-trial-02", ARM, 50, "SSH_TRIAL_2")
 
 class Guard(Exception):
     """Non-sensitive description only."""
@@ -247,6 +248,8 @@ def paired_preflight(owner, trial):
 
 
 class Deployment:
+    # Only a prior verified trial can be excluded from the new slot's 50 GB budget.
+    protected = None
     plan = PLAN
     by_name = BY_NAME
     cpu, ram, disk_limit = ARM_OCPUS, ARM_MEMORY_GB, 200
@@ -338,6 +341,12 @@ class Deployment:
                     settling = True
                     continue
                 n = vm.display_name
+                if self.protected and recovery.digest(vm.id) == self.protected[0]:
+                    require(n == EXTRA.name and comp == vm.compartment_id == self.dest
+                            and vm.availability_domain == self.ad and vm.shape == ARM
+                            and (vm.shape_config.ocpus, vm.shape_config.memory_in_gbs) == (2, 12),
+                            "Completed trial identity drift")
+                    continue
                 require(n in self.by_name and n not in vms and comp == self.dest, "Unexpected compute usage")
                 spec = self.by_name[n]
                 if self.ledger.known is not None:
@@ -361,6 +370,10 @@ class Deployment:
                     continue
                 require(comp == self.dest and d.lifecycle_state in ("AVAILABLE", "PROVISIONING", "RESTORING"),
                         "Unrelated boot storage")
+                if self.protected and recovery.digest(d.id) == self.protected[1]:
+                    require(d.compartment_id == self.dest and d.availability_domain == self.ad
+                            and d.size_in_gbs == EXTRA.gb, "Completed trial disk drift")
+                    continue
                 disks[d.id] = int(d.size_in_gbs)
                 volumes[d.id] = d
         if settling:
@@ -781,9 +794,7 @@ class Deployment:
 
 
 class TrialDeployment(Deployment):
-    """Independent, time-bounded launch in a second quota-limited compartment."""
-    plan = (EXTRA,)
-    by_name = {EXTRA.name: EXTRA}
+    """Only the selected, unfinished trial slot is managed by this runner."""
     cpu, ram, disk_limit = 2, 12, 50
 
     def __init__(self, owner):
@@ -796,18 +807,44 @@ class TrialDeployment(Deployment):
         self.children = owner.children
         self.stop_at = int(secret("OCI_TRIAL_UNTIL"))
         require(self.stop_at > 0, "Invalid extra launch cutoff")
-        require(key(EXTRA).split()[1] not in {key(s).split()[1] for s in PLAN}, "Repeated SSH key")
+        selected = os.environ.get("OCI_TRIAL_TARGET", EXTRA.name)
+        require(selected in (EXTRA.name, SECOND.name), "Unknown temporary target")
+        self.target = SECOND if selected == SECOND.name else EXTRA
+        self.plan = (self.target,)
+        self.by_name = {self.target.name: self.target}
+        specs = (*PLAN, EXTRA, SECOND) if self.target == SECOND else (*PLAN, EXTRA)
+        require(len({key(s).split()[1] for s in specs}) == len(specs), "Repeated SSH key")
         self.init_readers(*owner.mail_options)
         self.guard_net = owner.guard_net
         self.ready = {}
         self.images = owner.images
         self.report_not_before = 0.0
         self.ledger = LaunchLedger(self.dest, owner.control_receipts, self.plan)
-        self.done_key = "completed/" + self.ledger.markers[EXTRA].split("/")[-1]
+        self.done_key = "completed/" + self.ledger.markers[self.target].split("/")[-1]
         self.finished = False
         # The live runner supplies shared throttling and a separate placement cursor.
         self.controls = None
         self.monitor_sizes = False
+
+    def protect_first(self, history):
+        # Require the original success AND its unique boot binding. Never infer
+        # ownership from a display name or rotate the completed slot's token.
+        marker = LaunchLedger(self.dest, None, (EXTRA,)).markers[EXTRA]
+        first = recovery.Watch(marker, history)
+        tag = marker.split("/")[-1]
+        require("completed/" + tag in history and first.ready and first.pending is not None,
+                "First trial not verified")
+        prefix = "boot/v1/" + tag + "/"
+        records = [item[len(prefix):] for item in history if item.startswith(prefix)]
+        require(len(records) == 1 and re.fullmatch(r"[0-9a-f]{32}/[0-9a-f]{32}", records[0]),
+                "Missing or conflicting first trial disk binding")
+        instance, disk = records[0].split("/")
+        require(instance == first.pending.instance, "Completed trial binding mismatch")
+        self.protected = instance, disk
+
+    def inventory(self, *, layout=True):
+        require(self.target != SECOND or self.protected is not None, "First trial not reconciled")
+        return super().inventory(layout=layout)
 
 
 def finish_ready(owner, deployment):
@@ -884,7 +921,7 @@ def reconcile_plans(deployment, mode):
     if trial is None or trial.finished:
         return primary_done
     try:
-        print(f"独立临时 ARM · 2 核 12 GB · 50 GB · {boot.INITIAL} → {boot.TARGET} VPU/GB")
+        print(f"独立临时 ARM · {trial.target.name} · 2 核 12 GB · 50 GB · {boot.INITIAL} → {boot.TARGET} VPU/GB")
         trial_done = trial.run(apply, trial_read)
         if apply and trial.ready:
             trial_done = finish_ready(deployment, trial) and trial_done
@@ -923,6 +960,10 @@ def read_switch(deployment, mode, deadline):
             receipts = getattr(deployment, "control_receipts", None)
             if receipts and deployment.controls is None:
                 history = receipts.delivered()
+                trial = getattr(deployment, "trial", None)
+                extend = getattr(trial, "target", None) == SECOND
+                if extend:
+                    trial.protect_first(history)
                 deployment.controls = Controls(receipts, history, mode == "apply")
                 deployment.ledger.restore(history)
                 if mode == "apply":
@@ -930,7 +971,8 @@ def read_switch(deployment, mode, deadline):
                     deployment.direct_shapes = None
                     deployment.stats.observe(deployment)
                     deployment.upgrades = boot.Upgrades(receipts, history)
-                    deployment.journal = Journal(receipts, [s.name for s in (*PLAN, EXTRA)], history)
+                    deployment.journal = Journal(receipts, [s.name for s in (*PLAN, EXTRA)], history,
+                                                 append_slot=SECOND.name if extend else None)
                 if getattr(deployment, "trial", None) is not None:
                     deployment.trial.ledger.restore(history)
                     deployment.trial.controls = deployment.controls

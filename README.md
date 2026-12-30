@@ -7,15 +7,19 @@ A small infrastructure deployment for Singapore West. It targets a new pass ever
 | VM.Standard.A1.Flex | 1 | 4 OCPUs, 24 GB memory | 100 GB at 10 → 120 VPUs/GB |
 | VM.Standard.E2.1.Micro | 2 | Fixed micro | 50 GB at 10 → 120 VPUs/GB |
 
-### Time-limited additional A1
+### Two time-limited additional A1 slots
 
-One additional A1 uses 2 OCPUs, 12 GB of memory and a 50 GB boot volume initially at 10 VPUs/GB, then 120 VPUs/GB. All four machines together can incur PAYG charges, with 6 A1 OCPUs, 36 GB of A1 memory and 250 GB of storage. The additional machine has a separate compartment, resource caps, SSH key, capacity report, retry token and acceptance record. The three primary slots keep their existing configuration and 200 GB cap.
+Each additional A1 uses 2 OCPUs, 12 GB of memory and a 50 GB boot disk initially at 10 VPUs/GB, then 120 VPUs/GB. The five machines together can incur PAYG charges, with 8 A1 OCPUs, 48 GB of A1 memory and 300 GB of storage. The primary compartment still has its own 200 GB limit. The second compartment has 4 A1 OCPUs, 24 GB and 100 GB of storage across both temporary machines.
 
-The extra slot requires three Actions secrets. `OCI_TRIAL_COMPARTMENT` identifies the separate compartment, `SSH_TRIAL` holds the public key without its comment and `OCI_TRIAL_UNTIL` is an exclusive Unix timestamp in seconds. An independent, time-limited IAM permission also gates creation. The planner checks the deadline again just before sending the request. It leaves existing instances running, sends a notification after verification and never replaces an instance that started successfully. The cutoff is fixed in advance. It does not track early credit exhaustion.
+The workflow now selects `sg-arm-trial-02` through `OCI_TRIAL_TARGET`. It requires the completed first trial's launch, verified-running, disk binding and completion receipts. Only that specific original VM and 50 GB disk are excluded from the second slot's independent 50 GB inventory check. The first VM is never relaunched, reconfigured, notified or assigned to the second slot. The new instance uses the existing subnet without inheriting another VNIC's security groups.
+
+The two machines have distinct SSH public keys in `SSH_TRIAL` and `SSH_TRIAL_2`, separate retry tokens, independent notifications and separate completion markers. `OCI_TRIAL_COMPARTMENT` and the exclusive Unix timestamp `OCI_TRIAL_UNTIL` are shared. A time-limited IAM permission also gates creation. The planner checks the deadline again immediately before submitting. The cutoff stops new launches only. Existing instances and disks are retained and can continue incurring charges. It does not detect early credit exhaustion.
+
+The first batch with the new target appends a fifth generation counter after the four original counters without changing their order, request fingerprints or the receipt revision. A later downgrade to four slots is rejected. Do not run an older four-slot workflow against the expanded journal.
 
 ### Boot performance after launch
 
-All four slots request Balanced (10 VPUs/GB) at launch. The runner checks RUNNING, placement, size, SSH key, primary network, public IPv4 and the single attached boot disk. It permanently locks the instance slot before sending the ready email or changing the disk. A boot/v1 receipt pins the verified instance and disk using opaque digests. A missing launch response requires a matching pinned request and creation time. Unverified resources are left untouched.
+All five slots request Balanced (10 VPUs/GB) at launch. The runner checks RUNNING, placement, size, SSH key, primary network, public IPv4 and the single attached boot disk. It permanently locks the instance slot before sending the ready email or changing the disk. A boot/v1 receipt pins the verified instance and disk using opaque digests. A missing launch response requires a matching pinned request and creation time. Unverified resources are left untouched.
 
 The existing launcher requires VOLUME_UPDATE restricted to UpdateBootVolume in the two deployment compartments and the selected region. This operation permits other boot volume edits under OCI IAM. The planner submits only vpusPerGB=120 with the original boot volume ID and its current ETag after checking the attachment again. It never resizes, detaches, deletes or replaces a disk. Check mode is read-only.
 
@@ -61,7 +65,7 @@ Every slot keeps its existing retry token until an explicit host-capacity reject
 
 An absent VM, stale inventory, 404, unfinished work, successful work or a failed delete is never sufficient. A missing slot blocks duplicate requests for the same shape in that compartment. Unrelated shapes remain eligible after a complete inventory check. A verified running instance stays protected even if later deleted. A timeout, network error or ambiguous response pins the token, placement and request fingerprint. Replays require a fresh inventory check and identical parameters. The workflow refuses unresolved requests after 23 hours or if the payload changes. Never reset the fixed receipt revision. Interrupted or contradictory recovery records fail closed.
 
-Each live batch opens a journal on the receipt revision before submitting. It saves generation counters and any pending request fingerprints at exit. An interrupted batch with no closing record, or a failed acceptance receipt, blocks further creation pending manual reconciliation. Check OCI inventory, attachments and audit events before any recovery. No raw request payload or credential is stored. The primary compartment is capped at 4 A1 OCPUs, 24 GB A1 memory, two AMD Micro slots and 200 GB of disk. The additional compartment is capped at 2 A1 OCPUs, 12 GB of A1 memory and 50 GB of disk.
+Each live batch opens a journal on the receipt revision before submitting. It saves generation counters and any pending request fingerprints at exit. An interrupted batch with no closing record, or a failed acceptance receipt, blocks further creation pending manual reconciliation. Check OCI inventory, attachments and audit events before any recovery. No raw request payload or credential is stored. The primary compartment is capped at 4 A1 OCPUs, 24 GB A1 memory, two AMD Micro slots and 200 GB of disk. The additional compartment is capped at 4 A1 OCPUs, 24 GB of A1 memory and 100 GB of disk.
 
 ## Email notifications
 
