@@ -117,7 +117,11 @@ class LaunchTests(unittest.TestCase):
             self.d.run(True)
         self.assertEqual(self.saved, {self.d.ledger.markers[p.PLAN[0]]})
         self.d.ledger = p.LaunchLedger(self.d.dest, self.receipts)
+        self.rows = [report_row(p.MICRO, 0)]
         self.assertFalse(self.d.run(True))
+        self.assertEqual([row.instance_shape for row in
+                          self.d.compute.create_compute_capacity_report.call_args.args[0].shape_availabilities],
+                         [p.MICRO])
         self.assertEqual(self.d.compute.launch_instance.call_count, 2)
 
     def test_receipt_error_prevents_launch(self):

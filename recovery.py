@@ -1,7 +1,11 @@
 """Read-only OCI work request checks. Keep identifiers and raw messages off public logs."""
+from dataclasses import dataclass
 import hashlib
 import re
+import time
+
 import oci
+from attempts import UncertainLaunch
 
 
 def digest(value):
@@ -27,36 +31,157 @@ def inspect_launches(client, dest, resource_id=None):
     yield from work_items(client.list_work_requests, **params)
 
 
-def reason_category(code, message):
-    info = str(code) + " " + str(message)
-    for pattern, reason in (
-        ("out of (host )?capacity|outofhostcapacity|capacity (unavailable|exhausted)", "capacity"),
-        ("quota|limitexceeded|service limit", "quota"),
-        ("authoriz|permission|notallowed", "authorization"),
-        ("vpu|ultra high performance|multipath", "storage-performance"),
-        ("boot volume|block volume|volume attachment", "storage"),
-        ("vnic|subnet|public ip|network", "network"),
-        ("timed? ?out|time.?out", "timeout"),
-        ("internal|unexpected|unknown error", "internal"),
-    ):
-        if re.search(pattern, info, re.I):
-            return reason
-    return "other"
+def diagnose(deployment):
+    """Read-only check. Test the same scoped lookups used for recovery."""
+    for vm in getattr(deployment, "terminal_vms", []):
+        if vm.shape not in {s.shape for s in deployment.plan}:
+            continue
+        outcome = confirm(deployment.work, deployment.dest, Pending(0, digest(vm.id), "-"), vm.id)
+        print(f"Terminated instance · creation work request {outcome}")
 
 
-def diagnose(client, dest):
-    """Check work request visibility during a manual, read-only deployment check."""
+@dataclass(frozen=True)
+class Pending:
+    generation: int
+    instance: str
+    work: str
+
+    def encode(self):
+        return f"{self.generation}/{self.instance}/{self.work}"
+
+    @classmethod
+    def parse(cls, text):
+        if not re.fullmatch(r"[0-9]{1,10}/[0-9a-f]{32}/(?:[0-9a-f]{32}|-)", text):
+            raise UncertainLaunch("Bad provisioning receipt")
+        generation, instance, work = text.split("/")
+        return cls(int(generation), instance, work)
+
+
+def from_response(generation, response):
+    # A partial or unidentifiable HTTP success still locks the slot.
+    vm = digest(getattr(getattr(response, "data", None), "id", None))
+    if vm == "-":
+        return None
+    return Pending(generation, vm, digest(work_id(response)))
+
+
+def work_id(response):
+    headers = getattr(response, "headers", None) or {}
+    return next((v for k, v in headers.items() if str(k).lower() == "opc-work-request-id"), None)
+
+
+def confirm(client, dest, pending, raw_vm):
+    """ListWorkRequests returns summaries. Bind them by resource filter or exact work ID."""
+    if raw_vm and digest(raw_vm) != pending.instance:
+        return "UNKNOWN"
+    if not raw_vm and pending.work == "-":
+        return "UNKNOWN"
     try:
-        recent = list(inspect_launches(client, dest))
-        print(f"Work request lookup OK · count {len(recent)}")
-        for wr in recent[:8]:
-            op = wr.operation_type
-            safe_op = op if re.fullmatch(r"[a-zA-Z _-]{1,48}", op or "") else "other"
-            print(f"Work request · {safe_op} · {wr.status} · references {len(wr.resources or [])}")
-            if wr.status == "FAILED":
-                for err in work_items(client.list_work_request_errors, wr.id):
-                    print("Failure category", reason_category(err.code, err.message))
+        matches = []
+        for wr in inspect_launches(client, dest, raw_vm):
+            if wr.compartment_id != dest or wr.operation_type != "LaunchInstance" or not wr.id:
+                continue
+            if pending.work != "-" and digest(wr.id) != pending.work:
+                continue
+            matches.append(wr)
+            if pending.work != "-":
+                break  # Exact work request OCIDs are unique.
     except oci.exceptions.ServiceError as exc:
         if exc.status not in (403, 404):
             raise
-        print(f"::warning::Work request read unavailable (HTTP {exc.status})")
+        return "NO_ACCESS"
+    if len(matches) != 1:
+        return "UNKNOWN"
+    wr = matches[0]
+    if wr.status == "FAILED" and not wr.time_finished:
+        return "UNKNOWN"
+    return wr.status
+
+
+class Watch:
+    """Append-only provisioning receipts. Success is permanent, failed launches can retire."""
+    def __init__(self, marker, history):
+        self.prefix = "vm/v3/" + marker.split("/")[-1] + "/"
+        self.ready = self.prefix + "ready" in history
+        self.pending = None
+        self.last_check = None
+        self.clean_at = None
+        self.failed = set()
+        attempts = set()
+        for item in history:
+            if not item.startswith(self.prefix):
+                continue
+            suffix = item[len(self.prefix):]
+            if suffix == "ready":
+                continue
+            kind, _, record = suffix.partition("/")
+            if kind not in ("pending", "failed"):
+                raise UncertainLaunch("Unknown provisioning receipt")
+            (attempts if kind == "pending" else self.failed).add(Pending.parse(record))
+        unresolved = attempts - self.failed
+        if (self.failed - attempts or len(unresolved) > 1 or
+                len({a.generation for a in attempts}) != len(attempts)):
+            raise UncertainLaunch("Conflicting provisioning history")
+        if unresolved:
+            self.pending = unresolved.pop()
+        self.legacy = marker in history and not attempts and not self.ready
+        self.locked = self.legacy or self.ready or self.pending is not None
+
+    def start(self, receipts, pending):
+        if self.pending or self.ready or pending in self.failed:
+            raise UncertainLaunch("Overlapping launch receipt")
+        receipts.save(self.prefix + "pending/" + pending.encode(), "success")
+        self.pending = pending
+        self.legacy, self.locked = False, True
+        self.last_check = self.clean_at = None
+
+    def running(self, receipts):
+        if not self.ready:
+            receipts.save(self.prefix + "ready", "success")
+            self.ready = self.locked = True
+
+    def bind_legacy(self, deployment, spec, slot, marker):
+        """Only migrate an old A1 acceptance matching a unique terminal VM and timestamp."""
+        times = getattr(deployment.ledger.receipts, "accepted_at", {})
+        if not isinstance(times, dict) or marker not in times or spec.shape != "VM.Standard.A1.Flex":
+            return
+        candidates = [vm for vm in deployment.terminal_vms if vm.shape == spec.shape
+                      and vm.compartment_id == deployment.dest and vm.availability_domain == deployment.ad
+                      and vm.shape_config.ocpus == deployment.cpu
+                      and vm.shape_config.memory_in_gbs == deployment.ram
+                      and abs(vm.time_created.timestamp() - times[marker]) <= 2]
+        if len(candidates) == 1 and digest(candidates[0].id) != "-":
+            deployment.journal.begin()
+            self.start(deployment.ledger.receipts,
+                       Pending(slot.generation, digest(candidates[0].id), "-"))
+
+    def advance(self, deployment, spec, slot, tombstones):
+        # Require two distinct, clean inventory reads. A failed request alone
+        # cannot release a live or terminating VM, nor a VM with orphan storage.
+        if any(item.generation >= slot.generation for item in self.failed):
+            raise UncertainLaunch("Launch generation not advanced")
+        p = self.pending
+        if not p or self.ready:
+            self.clean_at = None
+            return False
+        if slot.generation != p.generation:
+            raise UncertainLaunch("Unsettled launch generation changed")
+        now = time.monotonic()
+        if self.clean_at is None:
+            self.clean_at = now
+            return False
+        if now - self.clean_at < 10 or (self.last_check is not None and now - self.last_check < 60):
+            return False
+        self.last_check = now
+        outcome = confirm(deployment.work, deployment.dest, p, (tombstones or {}).get(p.instance))
+        print(f"{spec.name} · OCI 创建工作请求 {outcome}", flush=True)
+        if outcome != "FAILED":
+            return False
+        deployment.journal.begin()
+        deployment.ledger.receipts.save(self.prefix + "failed/" + p.encode(), "success")
+        slot.rejected()
+        self.failed.add(p)
+        self.pending = None
+        self.locked = False
+        print(f"{spec.name} · 已确认创建失败，下一轮重新检查后重试。", flush=True)
+        return True

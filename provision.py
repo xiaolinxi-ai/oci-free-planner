@@ -118,14 +118,14 @@ def transient_reason(exc):
     return None
 
 
-def rows(method, **args):
+def rows(method, *, keep_terminal=False, **args):
     """Read every page or raise. Never interpret an API exception as an empty account."""
     data = []
     while True:
         page = method(**args)
         data.extend(page.data)
         if not page.next_page:
-            return [x for x in data if x.lifecycle_state not in ("TERMINATED", "DELETED")]
+            return data if keep_terminal else [x for x in data if x.lifecycle_state not in ("TERMINATED", "DELETED")]
         args["page"] = page.next_page
 
 
@@ -155,7 +155,7 @@ def key(spec):
 
 
 class LaunchLedger:
-    """One durable acceptance marker per planned VM, never per attempt."""
+    """Keep each slot locked from acceptance until verified asynchronous failure."""
     def __init__(self, dest, receipts, plan=PLAN):
         self.receipts = receipts
         self.markers = {
@@ -165,20 +165,49 @@ class LaunchLedger:
         self.known = None
 
     def restore(self, history):
-        self.known = {s for s, marker in self.markers.items() if marker in history}
+        self.watches = {s: recovery.Watch(marker, history) for s, marker in self.markers.items()}
+        self.known = {s for s, watch in self.watches.items() if watch.locked}
 
-    def verify(self, remaining):
+    def eligible(self, deployment, missing):
         if self.known is None:
-            # A fresh runner must successfully read the shared history before launching.
             self.restore(self.receipts.delivered())
-        for spec in self.markers:
-            if spec not in remaining:
-                self.accept(spec)
-        return self.known.isdisjoint(remaining)
+        for spec, watch in self.watches.items():
+            if spec not in missing:
+                if watch.pending:
+                    watch.running(self.receipts)
+                else:
+                    self.accept(spec)
+                watch.clean_at = None
+        eligible = []
+        for spec in missing:
+            watch = self.watches[spec]
+            if deployment.journal:
+                slot = deployment.slot(spec)
+                if watch.legacy:
+                    watch.bind_legacy(deployment, spec, slot, self.markers[spec])
+                if watch.advance(deployment, spec, slot, deployment.tombstones):
+                    self.known.discard(spec)
+                    continue
+            if watch.locked:
+                print(f"{spec.name} · 已受理或已启动，缺少失败证明，禁止重复创建。")
+            else:
+                eligible.append(spec)
+        # A missing AMD receipt still consumes a possible AMD slot. Don't use
+        # its sibling to bypass a stale inventory; ARM remains independent.
+        blocked = {spec.shape for spec in missing if spec not in eligible}
+        return [spec for spec in eligible if spec.shape not in blocked]
 
-    def accept(self, spec):
+    def accept(self, spec, response=None, generation=0):
         if spec not in self.known:
-            self.receipts.save(self.markers[spec], "success")
+            watch = self.watches[spec]
+            pending = recovery.from_response(generation, response)
+            if pending:
+                watch.start(self.receipts, pending)
+            elif watch.failed:
+                watch.running(self.receipts)
+            else:
+                self.receipts.save(self.markers[spec], "success")
+                watch.locked = True
             self.known.add(spec)
 
 
@@ -191,6 +220,7 @@ class Deployment:
     controls = None
     journal = None
     interval = POLL_MIN
+    tombstones = None
     monitor_sizes = False
     single_size_index = None
 
@@ -238,8 +268,11 @@ class Deployment:
         # No changes outside this deployment. Refuse to guess what else is consuming Free Tier.
         self.ready = {}
         vms, disks, volumes = {}, {}, {}
+        self.tombstones = {}
+        self.terminal_vms = []
+        settling = False
         for index, comp in enumerate(sorted(self.scopes)):
-            queries = [(self.compute.list_instances, dict(compartment_id=comp)),
+            queries = [(self.compute.list_instances, dict(compartment_id=comp, keep_terminal=True)),
                        (self.block.list_volumes, dict(compartment_id=comp))]
             if index == 0:
                 queries.append((self.iam.list_compartments, dict(
@@ -249,9 +282,21 @@ class Deployment:
                 require({c.id for c in layout[0]} == self.children, "Compartment layout changed")
             require(not extra_volumes, "Extra block storage")
             for vm in instances:
+                if vm.lifecycle_state in ("TERMINATED", "DELETED"):
+                    if comp == self.dest and vm.lifecycle_state == "TERMINATED":
+                        self.tombstones[recovery.digest(vm.id)] = vm.id
+                        self.terminal_vms.append(vm)
+                    continue
+                if vm.lifecycle_state == "TERMINATING" and comp == self.dest:
+                    settling = True
+                    continue
                 n = vm.display_name
                 require(n in self.by_name and n not in vms and comp == self.dest, "Unexpected compute usage")
                 spec = self.by_name[n]
+                if self.ledger.known is not None:
+                    watch = self.ledger.watches[spec]
+                    require(not watch.pending or watch.pending.instance == recovery.digest(vm.id),
+                            "Instance identity changed")
                 require(vm.shape == spec.shape and vm.availability_domain == self.ad, "Shape or AD drift")
                 if spec.shape == ARM:
                     require(vm.shape_config.ocpus == self.cpu and vm.shape_config.memory_in_gbs == self.ram, "A1 size drift")
@@ -263,10 +308,16 @@ class Deployment:
                     require(metadata.get("ssh_authorized_keys", "").split()[:2] == key(spec).split()[:2], "SSH key drift")
                 vms[n] = vm
             for d in rows(self.block.list_boot_volumes, availability_domain=self.ad, compartment_id=comp):
+                if comp == self.dest and d.lifecycle_state == "TERMINATING":
+                    settling = True
+                    continue
                 require(comp == self.dest and d.lifecycle_state in ("AVAILABLE", "PROVISIONING", "RESTORING"),
                         "Unrelated boot storage")
                 disks[d.id] = int(d.size_in_gbs)
                 volumes[d.id] = d
+        if settling:
+            print("Waiting for OCI cleanup.")
+            return None
         remaining = [s for s in self.plan if s.name not in vms]
         require(sum(disks.values()) + sum(s.gb for s in remaining) <= self.disk_limit, "Storage limit exceeded")
         require(len(disks) <= len(vms), "Orphaned boot volume")
@@ -485,7 +536,7 @@ class Deployment:
             require(self.journal.opened, "Unarmed launch")
         started_ns = time.monotonic_ns()
         try:
-            self.compute.launch_instance(details, opc_retry_token=retry)
+            self.accepted_response = self.compute.launch_instance(details, opc_retry_token=retry)
             outcome = "请求已受理，等待启动验证"
             return True
         except oci.exceptions.ServiceError as ex:
@@ -535,19 +586,21 @@ class Deployment:
         self.stage = "实例和磁盘清单"
         remaining = self.inventory()
         if remaining is None:
+            if self.ledger.known is not None:
+                for watch in self.ledger.watches.values():
+                    watch.clean_at = None
             return False
         self.stage = "创建记录核对"
+        if not create and getattr(self, "work", None) is not None:
+            recovery.diagnose(self)
         if self.stop_at is not None and remaining and self.expired():
             print("临时机到期，已停止尝试。")
             return True
-        if create and not self.ledger.verify(remaining):
-            if self.stop_at is not None:
-                print("临时机已有创建记录，等待核验，不补开。")
-                return False
-            print("Previously accepted VM absent from inventory. Holding all launches.")
-            return False
+        snapshot = remaining
+        if create:
+            remaining = self.ledger.eligible(self, snapshot)
         if not remaining:
-            return True
+            return not snapshot
 
         # Resolve each platform image once. Prepare independent, idempotent
         # payloads for every missing slot before taking the capacity snapshot.
@@ -563,7 +616,7 @@ class Deployment:
 
         # Recheck the entire plan after image lookup. A change invalidates this batch.
         self.stage = "实例和磁盘清单"
-        if resolved and self.inventory() != remaining:
+        if resolved and self.inventory() != snapshot:
             print("Inventory changed during preparation. Deferring launches.")
             return False
         log = RunLog()
@@ -603,14 +656,14 @@ class Deployment:
                     if self.launch(spec, prepared[spec], received_ns, log):
                         if self.journal:
                             self.journal.inflight = True
-                        launched.append(spec)
+                        launched.append((spec, self.accepted_response))
                         available[spec.shape] = max(0, available[spec.shape] - 1)
                     else:
                         available[spec.shape] = 0
         finally:
             log.flush()
-            for spec in launched:
-                self.ledger.accept(spec)
+            for spec, response in launched:
+                self.ledger.accept(spec, response, self.slot(spec).generation)
                 self.slot(spec).settled()
             if self.journal:
                 self.journal.inflight = False
@@ -640,6 +693,7 @@ class TrialDeployment(Deployment):
         require(self.dest not in owner.scopes, "Extra compartment must be separate")
         self.scopes = {self.dest}
         self.limits = getattr(owner, "limits", None)
+        self.work = getattr(owner, "work", None)
         self.children = owner.children
         self.stop_at = int(secret("OCI_TRIAL_UNTIL"))
         require(self.stop_at > 0, "Invalid extra launch cutoff")
@@ -659,9 +713,6 @@ class TrialDeployment(Deployment):
 def reconcile(deployment, mode):
     from notify import Mailer
     # A failed preflight must not replay notifications or mask the original error.
-    if mode == "check" and hasattr(deployment, "work"):
-        recovery.diagnose(deployment.work, deployment.dest)
-        recovery.diagnose(deployment.work, deployment.trial.dest)
     complete = deployment.run(mode == "apply")
     sent = False
     if mode == "apply" and deployment.ready:

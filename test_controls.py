@@ -130,6 +130,11 @@ class LivePathTests(unittest.TestCase):
 
     def test_first_amd_accepted_not_repeated_on_stale_inventory(self):
         self.base.rows[0].availability_status = "HARDWARE_NOT_SUPPORTED"
+        def report(query):
+            requested = {item.instance_shape for item in query.shape_availabilities}
+            return SimpleNamespace(data=p.m.ComputeCapacityReport(shape_availabilities=[
+                row for row in self.base.rows if row.instance_shape in requested]))
+        self.report.side_effect = report
         self.base.simulate_batch(3)
         self.submit.assert_called_once()
         self.assertEqual(self.submit.call_args.args[0].display_name,"sg-amd-01")

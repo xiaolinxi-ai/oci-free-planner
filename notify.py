@@ -1,4 +1,5 @@
 """One private OCI notification per verified instance, with a public, opaque receipt."""
+from datetime import datetime
 import hashlib
 import ipaddress
 import json
@@ -38,12 +39,15 @@ class Receipts:
 
     def delivered(self):
         result = set()
+        self.accepted_at = {}
         for page in range(1, 201):
             items = self.api(f"commits/{self.rev}/statuses?per_page=100&page={page}")
             ensure(isinstance(items, list))
             for item in items:
                 if item["state"] == "success" and item["creator"]["login"] == "github-actions[bot]":
                     result.add(item["context"])
+                    if item["context"].startswith("launched/") and item.get("created_at"):
+                        self.accepted_at[item["context"]] = datetime.fromisoformat(item["created_at"]).timestamp()
             if len(items) < 100:
                 return result
         raise ValueError("Receipt history too long")
@@ -53,7 +57,7 @@ class Receipts:
                     description="Notification accepted" if state == "success" else "Sending notification")
         if context.startswith("launched/"):
             body["description"] = "Instance launch recorded"
-        elif context.startswith(("poll/", "attempt/v2/")):
+        elif context.startswith(("poll/", "attempt/v2/", "vm/v3/")):
             body["description"] = "Polling control checkpoint"
         for delay in (0, 2, 5):
             if delay:
