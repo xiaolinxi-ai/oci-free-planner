@@ -203,9 +203,10 @@ class LivePathTests(unittest.TestCase):
             starts.append((self.base.now, self.d.interval))
             raise empty_response()
         self.submit.side_effect = reject
-        self.base.simulate_batch(36)
-        self.assertEqual(starts, [(576 + i * 24, 24) for i in range(10)] + [(816, 12), (828, 12)])
-        self.assertEqual(self.report.call_count, 5)
+        with patch.object(p.random, "randint", return_value=18), patch.object(p, "POLL_SECONDS", 5):
+            self.base.simulate_batch(44)
+        self.assertEqual(starts, [(576 + i * 18, 18) for i in range(10)] + [(756, 5), (761, 5)])
+        self.assertEqual(self.report.call_count, 4)  # Initial report, then passes 33, 36 and 41.
         self.assertEqual(self.d.controls.level, 0)
         self.assertEqual(self.submit.call_args_list[0].kwargs, self.submit.call_args_list[1].kwargs)
 
@@ -217,6 +218,7 @@ class LivePathTests(unittest.TestCase):
         self.d.trial.ledger.watches = {}
         self.d.trial.run.return_value = False
         self.d.validate_network.side_effect = oci.exceptions.ServiceError(429, "TooManyRequests", {}, "")
+        self.enterContext(patch.object(p.random, "randint", return_value=18))
         self.base.simulate_batch(3)
         self.d.validate_network.assert_called_once()
         self.d.trial.run.assert_not_called()
@@ -224,9 +226,9 @@ class LivePathTests(unittest.TestCase):
         self.d.validate_network.side_effect = None
         self.submit.side_effect = empty_response()
         self.d.controls = None
-        self.base.simulate_batch(14)
+        self.base.simulate_batch(18)
         self.d.trial.run.assert_called_once()
-        self.assertEqual((self.d.interval, self.d.trial.interval), (24, 24))
+        self.assertEqual((self.d.interval, self.d.trial.interval), (18, 18))
         self.assertEqual(self.d.controls.level, 1)
 
     def test_slowest_retry_after_wins_over_other_inventory_errors(self):

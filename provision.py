@@ -28,7 +28,8 @@ LOCAL_TIME = timezone(timedelta(hours=8))
 ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
-POLL_MIN, POLL_MAX = 8, 10
+POLL_SECONDS = 5
+RECOVERY_SECONDS = (16, 20)
 REPORT_EVERY = 5
 OBSERVE_EVERY = 10
 BATCH_SIZE = 360
@@ -257,7 +258,7 @@ class Deployment:
     stop_at = None
     controls = None
     journal = None
-    interval = POLL_MIN
+    interval = POLL_SECONDS
     tombstones = None
     monitor_sizes = False
     round_number = 0
@@ -1006,10 +1007,6 @@ def run_batch(deployment, mode, passes=BATCH_SIZE):
                 deployment.stats.publish(final=True)
 
 
-def poll_interval():
-    return random.randint(POLL_MIN, POLL_MAX)
-
-
 def _batch(deployment, mode, passes):
     if mode != "apply":
         passes = 1
@@ -1022,7 +1019,7 @@ def _batch(deployment, mode, passes):
             break
         wait_until(deadline)
         round_start = time.monotonic()
-        interval = poll_interval()
+        interval = POLL_SECONDS
         stamp = datetime.now(LOCAL_TIME).isoformat(timespec="seconds")
         deadline = round_start + interval
         for attempt in range(len(RETRY_DELAYS) + 1):
@@ -1037,7 +1034,7 @@ def _batch(deployment, mode, passes):
                 # read_switch restores any cross-run throttle before the first poll.
                 slow = bool(controls and controls.level)
                 if slow:
-                    interval *= 2
+                    interval = random.randint(*RECOVERY_SECONDS)
                     deadline = round_start + interval
                 if deployment is not None:
                     deployment.round_number = number

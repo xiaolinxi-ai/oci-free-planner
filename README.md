@@ -1,6 +1,6 @@
 # OCI free instance plan
 
-A small infrastructure deployment for Singapore West. It targets a new pass every 8–10 seconds and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs and their boot performance are verified, OCI has accepted their notifications and the extra launch and disk verification are complete or its window closed without a launch.
+A small infrastructure deployment for Singapore West. It targets a new pass every 5 seconds and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs and their boot performance are verified, OCI has accepted their notifications and the extra launch and disk verification are complete or its window closed without a launch.
 
 | Shape | Quantity | Configuration | Boot disk per VM |
 | --- | ---: | --- | ---: |
@@ -51,11 +51,11 @@ For LimitExceeded or QuotaExceeded the operator reads the relevant CPU, memory a
 
 ## Timing and recovery
 
-Each production pass picks an interval from 8 through 10 seconds between round starts. This is a target for the combined plan. A specific shape can be attempted less often. It uses a monotonic clock, serial launches, no catch-up bursts and a 61-minute budget of at most 360 passes. Workload, throttling, startup and queuing can lengthen intervals. A separate delayed job queues one successor after ten minutes. Hourly scheduling remains a fallback. The production concurrency group allows only one running job with one pending successor. The reconcile job runs even while the delayed job shows Waiting.
+Production rounds target a fixed 5 seconds between starts under normal conditions. This is a target for the combined plan. A specific shape can be attempted less often. It uses a monotonic clock, serial launches, no catch-up bursts and a 61-minute budget of at most 360 passes. Workload, throttling, startup and queuing can lengthen intervals. A separate delayed job queues one successor after ten minutes. Hourly scheduling remains a fallback. The production concurrency group allows only one running job with one pending successor. The reconcile job runs even while the delayed job shows Waiting.
 
 Read-only mode `check` runs once and checks quota visibility. When armed, `apply-once` runs one live pass and `apply-sample` runs up to eight. Neither queues its own successor. Use `apply` for sustained operation or `resume` for a delayed restart. Disabling the workflow stops future passes.
 
-Eligible read failures before any submission can be retried after 2 and 5 seconds within the current pass. After a launch attempt, the next pass starts with fresh inventory. An OCI HTTP 429 stops the pass. Both compartments pause OCI requests for 5, 10, 20, 40 and up to 80 minutes on repeated throttling, or longer if Retry-After requests it. After the pause the planner doubles the normal interval to 16–20 seconds for ten completed passes before returning to full speed. Another 429 during this period escalates the cooldown. A capacity rejection alone does not trigger throttling. Shared cooldowns persist in the original poll/v1 receipts. If a batch ends during recovery the next runner repeats the ten slower passes.
+Eligible read failures before any submission can be retried after 2 and 5 seconds within the current pass. After a launch attempt, the next pass starts with fresh inventory. An OCI HTTP 429 stops the pass. Both compartments pause OCI requests for 5, 10, 20, 40 and up to 80 minutes on repeated throttling, or longer if Retry-After requests it. After the pause the planner uses a random interval of 16–20 seconds for ten completed passes before returning to full speed. Another 429 during this period escalates the cooldown. A capacity rejection alone does not trigger throttling. Shared cooldowns persist in the original poll/v1 receipts. If a batch ends during recovery the next runner repeats the ten slower passes.
 
 ## Preventing duplicate launches
 
