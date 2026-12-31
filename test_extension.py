@@ -60,7 +60,7 @@ class TrialPair(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, OCI_TRIAL_TARGET=p.SECOND.name,
                                       SSH_TRIAL_2="ssh-ed25519 " + "E"*68))
-        self.fx = fx = parallel.PairedPolling("test_three_parallel_reads_then_serial_launch_and_one_shared_check")
+        self.fx = fx = parallel.PairedPolling("test_parallel_preflight_then_concurrent_launch")
         fx.setUp()
         self.addCleanup(fx.doCleanups)
         self.t = t = fx.t
@@ -93,7 +93,7 @@ class TrialPair(unittest.TestCase):
         self.assertEqual(self.t.compute.create_compute_capacity_report.call_count, 3)
         self.t.block.update_boot_volume.assert_not_called()
         self.t.net.update_vnic.assert_not_called()
-        self.assertEqual(self.fx.d.compute.launch_instance.call_count, 11)
+        self.assertEqual(self.fx.d.compute.launch_instance.call_count, 33)
         self.assertNotIn("previous-boot", self.fx.output.getvalue())
 
     def test_first_slot_never_replaced_after_removal(self):
@@ -131,7 +131,7 @@ class TrialPair(unittest.TestCase):
         self.t.stop_at = 10000
         self.fx.batch(3)
         self.launch.assert_not_called()
-        self.assertEqual(self.fx.d.compute.launch_instance.call_count, 3)
+        self.assertEqual(self.fx.d.compute.launch_instance.call_count, 9)
         self.assertTrue(self.t.finished)
 
     def test_accepted_second_still_locked_across_runner_change(self):
@@ -158,6 +158,7 @@ class VerifiedSecond(unittest.TestCase):
             t = d.trial = p.TrialDeployment(d)
         t.compute, t.block, t.net, t.iam = d.compute, d.block, d.net, d.iam
         t.readers = {t.dest: d.readers[d.dest]}
+        t.launch_clients = {t.target: t.compute}
         d.inventory = Mock(return_value=list(d.plan))
         d.run = Mock(return_value=False)
         t.compute.create_compute_capacity_report.return_value.data.shape_availabilities.pop()

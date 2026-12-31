@@ -151,12 +151,15 @@ class BatchRecovery(unittest.TestCase):
             shape_availabilities=[base.report_row(row.instance_shape, 0) for row in details.shape_availabilities]))
         self.submit.side_effect = oci.exceptions.ServiceError(500, "InternalError", {}, "Out of host capacity")
         self.base.simulate_batch(3)
-        self.assertEqual([x.args[0].shape for x in self.submit.call_args_list],[p.MICRO, p.MICRO, p.ARM])
-        self.assertEqual(self.submit.call_args.args[0].fault_domain,"FAULT-DOMAIN-1")
+        calls = self.submit.call_args_list
+        self.assertEqual([x.args[0].shape for x in calls[:4]], [p.MICRO]*4)
+        self.assertCountEqual([x.args[0].shape for x in calls[4:]], [p.MICRO,p.MICRO,p.ARM])
+        self.assertEqual(next(x.args[0].fault_domain for x in calls if x.args[0].shape==p.ARM),
+                         "FAULT-DOMAIN-1")
         self.assertIn(marker,self.base.saved)
         self.restart()
         self.base.simulate_batch(1)
-        self.assertEqual(self.submit.call_count, 4)
+        self.assertEqual(self.submit.call_count, 10)
 
     def test_intervening_cleanup_or_missing_evidence_does_not_release(self):
         self.base.simulate_batch(1)

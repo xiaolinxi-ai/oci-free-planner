@@ -58,6 +58,8 @@ class PairedPolling(unittest.TestCase):
                 reader.boot.list_boot_volumes.return_value = page()
             x.compute.create_compute_capacity_report.side_effect = self.report
             x.compute.launch_instance.side_effect = self.reject
+            for client in x.launch_clients.values():
+                client.launch_instance = x.compute.launch_instance
 
     def advance(self, seconds):
         self.now += seconds
@@ -70,14 +72,13 @@ class PairedPolling(unittest.TestCase):
             fault_domain=item.fault_domain) for item in request.shape_availabilities]))
 
     def reject(self, req, **kwargs):
-        self.assertIs(threading.current_thread(), threading.main_thread())
         self.trace.append((self.d.round_number, req.display_name, self.now))
         raise oci.exceptions.ServiceError(500, "InternalError", {}, "Out of host capacity")
 
     def batch(self, count=1):
         return p.run_batch(self.d, "apply", count)
 
-    def test_three_parallel_reads_then_serial_launch_and_one_shared_check(self):
+    def test_parallel_preflight_then_concurrent_launch(self):
         d, t = self.d, self.t
         for attr in ("compute", "block", "net", "iam"):
             self.assertIsNot(getattr(d, attr), getattr(t, attr))
@@ -92,7 +93,8 @@ class PairedPolling(unittest.TestCase):
              patch.object(t, "inventory", together(t.inventory)), \
              patch.object(d, "validate_network", together(d.validate_network)):
             self.assertFalse(self.batch())
-        self.assertEqual([e for _, e, _ in self.trace], ["main", "sg-arm-01", "extra", "sg-arm-trial-01"])
+        self.assertCountEqual([e for _, e, _ in self.trace[:2]], ["main", "extra"])
+        self.assertCountEqual([e for _, e, _ in self.trace[2:]], [s.name for s in (*p.PLAN,p.EXTRA)])
         d.guard_net.get_subnet.assert_called_once_with("subnet")
         d.guard_rules.get_security_list.assert_called_once_with("rule")
         d.iam.list_compartments.assert_called_once()
@@ -119,7 +121,7 @@ class PairedPolling(unittest.TestCase):
         self.assertFalse(self.batch())
         for method in methods:
             method.assert_called_once()
-        self.assertEqual(self.d.compute.launch_instance.call_count, 1)
+        self.assertEqual(self.d.compute.launch_instance.call_count, 3)
         self.assertEqual(self.t.compute.launch_instance.call_count, 1)
 
     def test_root_boot_page_429_stops_both_and_overrides_other_failures(self):
@@ -133,32 +135,34 @@ class PairedPolling(unittest.TestCase):
         self.assertEqual(self.d.controls.until, 10630)
         self.assertFalse(self.trace)
 
-    def test_primary_launch_429_never_submits_trial(self):
+    def test_primary_launch_429_stops_all_subsequent_groups(self):
         self.d.compute.launch_instance.side_effect = throttled(480)
         self.batch(4)
         self.assertEqual(self.d.controls.until, 10480)
-        self.d.compute.launch_instance.assert_called_once()
-        self.t.compute.launch_instance.assert_not_called()
+        self.assertEqual(self.d.compute.launch_instance.call_count, 3)
+        self.t.compute.launch_instance.assert_called_once()
 
     def test_github_budget_floor_applies_to_both_plans(self):
         self.d.switch = N(floor=5, unchanged=False)
         self.batch(3)
-        for names in [{s.name for s in p.PLAN}, {p.EXTRA.name}]:
-            self.assertEqual([t for _, name, t in self.trace if name in names], [0, 5, 10])
+        for spec in (*p.PLAN,p.EXTRA):
+            self.assertEqual([t for _, name, t in self.trace if name == spec.name], [0, 5, 10])
 
     def test_three_second_starts_and_every_tenth_sample_after_both_plans(self):
         self.assertFalse(self.batch(21))
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 21)
         samples = [i for i, (_, kind, _) in enumerate(self.trace) if kind == "sample"]
         self.assertEqual([self.trace[i][0] for i in samples], [10,20])
-        self.assertEqual([self.trace[i-1][1] for i in samples], ["sg-arm-trial-01"]*2)
+        for index in samples:
+            self.assertCountEqual([entry[1] for entry in self.trace[index-4:index]],
+                                  [s.name for s in (*p.PLAN,p.EXTRA)])
         for label in ["main","extra"]:
             self.assertEqual([n for n, k, _ in self.trace if k == label], [1,6,11,16,21])
-        for names in [{s.name for s in p.PLAN}, {p.EXTRA.name}]:
-            starts = [stamp for _, kind, stamp in self.trace if kind in names]
+        for spec in (*p.PLAN,p.EXTRA):
+            starts = [stamp for _, kind, stamp in self.trace if kind == spec.name]
             self.assertEqual([b-a for a,b in zip(starts,starts[1:])], [3]*20)
         self.assertEqual(self.t.compute.launch_instance.call_count, 21)
-        self.assertEqual(self.d.compute.launch_instance.call_count, 21)
+        self.assertEqual(self.d.compute.launch_instance.call_count, 63)
 
     def test_read_failure_then_fresh_inventory_blocks_stale_launch(self):
         self.t.compute.list_instances.side_effect = [TimeoutError(), page(N(lifecycle_state="PROVISIONING",
@@ -169,7 +173,7 @@ class PairedPolling(unittest.TestCase):
         self.assertEqual(self.d.compute.list_instances.call_count, 2)
         self.assertEqual(self.d.readers["root"].compute.list_instances.call_count, 2)
         self.t.compute.launch_instance.assert_not_called()
-        self.d.compute.launch_instance.assert_called_once()
+        self.assertEqual(self.d.compute.launch_instance.call_count, 3)
 
     def test_fatal_inventory_error_never_submits_either_plan(self):
         self.t.block.list_boot_volumes.return_value = page(N(id="orphan", size_in_gbs=50, lifecycle_state="AVAILABLE"))
@@ -208,8 +212,8 @@ class PairedPolling(unittest.TestCase):
             jitter.assert_called_with(16, 20)
         for kind in ["main","extra"]:
             self.assertEqual([t for _, k, t in self.trace if k == kind], [300,388,480])
-        for names in [{s.name for s in p.PLAN}, {p.EXTRA.name}]:
-            self.assertEqual([t for _, k, t in self.trace if k in names],
+        for spec in (*p.PLAN,p.EXTRA):
+            self.assertEqual([t for _, k, t in self.trace if k == spec.name],
                              [300,316,336,352,372,388,408,424,444,460,480,483])
         self.assertEqual((self.d.interval, self.t.interval, self.d.controls.level), (3,3,0))
 
@@ -229,7 +233,7 @@ class PairedPolling(unittest.TestCase):
         self.now = 931
         self.batch()
         for deployment in [self.d, self.t]:
-            self.assertEqual(deployment.compute.launch_instance.call_count, 2)
+            self.assertEqual(deployment.compute.launch_instance.call_count, 2*len(deployment.plan))
 
     def test_read_retries_fit_inside_three_second_pass(self):
         self.t.compute.list_instances.side_effect = [TimeoutError(), TimeoutError(), page()]
@@ -241,8 +245,8 @@ class PairedPolling(unittest.TestCase):
     def test_stale_trial_read_after_slow_primary_is_discarded(self):
         def slow(*args, **kw):
             self.advance(3)
-            return self.reject(*args, **kw)
-        self.d.compute.launch_instance.side_effect = slow
+            return self.report(*args, **kw)
+        self.d.compute.create_compute_capacity_report.side_effect = slow
         self.t.readers["extra"].volumes.list_volumes.side_effect = [page(), page(N(lifecycle_state="AVAILABLE"))]
         with self.assertRaisesRegex(p.Guard, "Extra block storage"):
             self.batch()
@@ -262,7 +266,9 @@ class PairedPolling(unittest.TestCase):
         self.d.controls = None
         self.assertFalse(self.batch(2))
         calls = self.d.compute.launch_instance.call_args_list + self.t.compute.launch_instance.call_args_list
-        self.assertEqual([c.args[0].display_name for c in calls], [s.name for s in (*p.PLAN,p.EXTRA)])
+        order = [s.name for s in (*p.PLAN,p.EXTRA)]
+        calls.sort(key=lambda c: order.index(c.args[0].display_name))
+        self.assertEqual([c.args[0].display_name for c in calls], order)
         self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}), 4)
         self.assertEqual([c.args[0].source_details.boot_volume_size_in_gbs for c in calls], [100,50,50,50])
         self.assertEqual([c.args[0].source_details.boot_volume_vpus_per_gb for c in calls], [10]*4)
@@ -296,8 +302,8 @@ class PairedPolling(unittest.TestCase):
         rows = [v for (label, _), v in self.d.stats.groups.items() if label == "A1 2/12"]
         self.assertEqual([sum(getattr(r,k) for r in rows) for k in
                           ("reports","positive","calls","accepted","ready")], [20,16,100,0,0])
-        self.assertEqual(self.output.getvalue().count("无报告直提"),160)
-        self.assertEqual(self.output.getvalue().count("收到报告至调用 SDK"),40)
+        self.assertEqual(self.output.getvalue().count("无报告直提"),340)
+        self.assertEqual(self.output.getvalue().count("收到报告至调用 SDK"),60)
         self.assertNotIn("private", self.output.getvalue())
 
     def test_direct_round_accepted_then_stale_inventory_blocks_repeat(self):
@@ -326,13 +332,13 @@ class PairedPolling(unittest.TestCase):
         self.batch(6)
         self.assertEqual(self.d.controls.level, 1)
         self.assertEqual(self.t.compute.launch_instance.call_count, 2)
-        self.assertEqual(self.d.compute.launch_instance.call_count, 2)
+        self.assertEqual(self.d.compute.launch_instance.call_count, 6)
         self.assertEqual(self.d.controls.until, 10363)
         self.now = 362
         self.d.controls = None
         self.batch()
         self.assertEqual(self.t.compute.launch_instance.call_count, 2)
-        self.assertEqual(self.d.compute.launch_instance.call_count, 2)
+        self.assertEqual(self.d.compute.launch_instance.call_count, 6)
         self.now = 363
         self.batch()
         calls = self.t.compute.launch_instance.call_args_list
@@ -344,7 +350,7 @@ class PairedPolling(unittest.TestCase):
         self.batch(4)
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 4)
         self.assertEqual(self.t.compute.launch_instance.call_count, 1)
-        self.assertEqual(self.d.compute.launch_instance.call_count, 4)
+        self.assertEqual(self.d.compute.launch_instance.call_count, 12)
 
     def test_failed_report_forces_fresh_check_before_direct_resumes(self):
         def fail_sixth(req):

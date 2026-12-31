@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from dataclasses import dataclass
+from threading import Barrier
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -315,6 +316,10 @@ class Deployment:
     def init_readers(self, auth, kw):
         # Each compartment has dedicated SDK sessions for its concurrent reads.
         self.compute = oci.core.ComputeClient(auth, **kw)
+        # Capacity and inventory have finished before any call to launch_instance.
+        # One reusable SDK session per slot, including both Micro requests.
+        self.launch_clients = {spec: (self.compute if i == 0 else oci.core.ComputeClient(auth, **kw))
+                               for i, spec in enumerate(self.plan)}
         self.block = oci.core.BlockstorageClient(auth, **kw)
         self.net = oci.core.VirtualNetworkClient(auth, **kw)
         self.iam = oci.identity.IdentityClient(auth, **kw)
@@ -531,7 +536,7 @@ class Deployment:
             if status == NO_HOST:
                 self.shortages.add(shape)
             require(count is None or (type(count) is int and count >= 0), "Invalid capacity count")
-            # An unspecified count permits only one attempt for an available shape.
+            # Count the sampled placement once when OCI omits the count.
             result[shape] = (1 if count is None else count) if status == "AVAILABLE" else 0
             availability = "有余量" if result[shape] else "不可用"
             reported = "未提供" if count is None else count
@@ -616,77 +621,10 @@ class Deployment:
             ok = ok and left >= need
         return ok
 
-    def launch(self, spec, prepared, received_ns, log):
-        details, retry = prepared
-        slot = self.slot(spec)
-        domain = details.fault_domain or "AUTO"
-        number = slot.generation
-        replay = bool(slot.since)
-        if self.expired():
-            log.add("临时 ARM 创建窗口已关闭，未提交。")
-            return False
-        if not hasattr(self, "quota_errors"):
-            self.quota_errors = {}
-        slot.plan(fingerprint(oci.util.to_dict(details), retry))
-        if self.controls:
-            self.controls.submitted = True
-        outcome = "请求未确认"
-        diagnostic = ""
-        ended_ns = None
-        accepted = False
-        if self.journal:
-            require(self.journal.opened, "Unarmed launch")
-        started_ns = time.monotonic_ns()
-        try:
-            self.accepted_response = self.compute.launch_instance(details, opc_retry_token=retry)
-            accepted = True
-            outcome = "请求已受理，等待启动验证"
-            return True
-        except oci.exceptions.ServiceError as ex:
-            ended_ns = time.monotonic_ns()
-            diagnostic = self.diagnostic(ex)
-            if ex.status == 429:
-                outcome = "OCI 限流"
-                raise
-            if no_host(ex):
-                self.quota_errors.pop(spec.name, None)
-                slot.rejected()
-                outcome = "创建时主机容量不足 (OUT_OF_HOST_CAPACITY)"
-                return False
-            if ex.code in ("LimitExceeded", "QuotaExceeded") and ex.status in (400, 403, 409):
-                outcome = "OCI 配额不足"
-                self.quota_errors[spec.name] = self.quota_errors.get(spec.name, 0) + 1
-                if not replay:
-                    slot.settled()
-                self.stage = "配额复核"
-                room = self.verify_quota(spec, log)
-                if not room or self.quota_errors[spec.name] > 3:
-                    log.add(f"::warning::{spec.name} 配额不足或待核实，本批暂停该规格。")
-                    self.quota_errors[spec.name] = 4
-                else:
-                    log.add(f"{spec.name} · 配额仍有余量，下轮重新核验 · {self.quota_errors[spec.name]}/3")
-                self.stage = "实例创建"
-                return False
-            outcome = "OCI 拒绝请求或结果不明"
-            raise
-        except (http_errors.RequestException, TimeoutError, ConnectionError) as ex:
-            diagnostic = self.diagnostic(ex)
-            raise
-        finally:
-            elapsed = ((ended_ns or time.monotonic_ns()) - started_ns) / 1e6
-            timing = ("无报告直提" if received_ns is None else
-                      f"收到报告至调用 SDK {(started_ns - received_ns) / 1e6:.3f} ms")
-            log.add(f"{LABEL[spec.shape]} · {spec.name} · {outcome} · "
-                    f"{domain} · 第 {number+1} 组 · {'原令牌复核' if replay else '首次提交'} · "
-                    f"{timing} · SDK 请求耗时 {elapsed:.1f} ms · {diagnostic}")
-            if self.stats:
-                self.stats.submission(self.group(spec.shape), details.fault_domain, elapsed, replay,
-                                      accepted, spec.name, number)
-
     def expired(self):
         return self.stop_at is not None and time.time() >= self.stop_at
 
-    def run(self, create, checked=None):
+    def run(self, create, checked=None, batch=None):
         if checked is None:
             self.stage = "网络校验"
             self.validate_network()
@@ -698,8 +636,13 @@ class Deployment:
                 # A slow primary launch, receipt or email may outlive the trial read.
                 self.stage = "实例和磁盘清单"
                 checked = snapshot(self)
-        complete = self.poll(create, checked.remaining)
-        if create and self.ready:
+        complete = self.poll(create, checked, batch)
+        if create:
+            self.lock_ready()
+        return complete
+
+    def lock_ready(self):
+        if self.ready:
             # This also covers partial inventory and the immediate post-launch read.
             # Lock all verified VMs before attempting any notification or disk update.
             self.stage = "启动确认"
@@ -710,9 +653,9 @@ class Deployment:
                         "Running instance mismatch")
                 watch.running(self.ledger.receipts)
                 self.ledger.known.add(spec)
-        return complete
 
-    def poll(self, create, remaining):
+    def poll(self, create, checked, batch):
+        remaining = checked.remaining
         if remaining is None:
             if self.ledger.known is not None:
                 for watch in self.ledger.watches.values():
@@ -724,14 +667,11 @@ class Deployment:
         if self.stop_at is not None and remaining and self.expired():
             print("临时机到期，已停止尝试。")
             return True
-        snapshot = remaining
         if create:
-            remaining = self.ledger.eligible(self, snapshot)
+            remaining = self.ledger.eligible(self, remaining)
         if not remaining:
-            return not snapshot
+            return not checked.remaining
 
-        # Resolve each platform image once. Prepare independent, idempotent
-        # payloads for every missing slot before taking the capacity snapshot.
         resolved = False
         prepared = {}
         self.stage = "镜像查询"
@@ -742,32 +682,27 @@ class Deployment:
                 print(f"镜像已就绪 · {LABEL[spec.shape]} · Ubuntu 24.04 Minimal", flush=True)
             prepared[spec] = self.prepare(spec, self.images[spec.shape])
 
-        # Recheck the entire plan after image lookup. A change invalidates this batch.
         self.stage = "实例和磁盘清单"
-        if resolved and self.inventory() != snapshot:
-            print("Inventory changed during preparation. Deferring launches.")
+        if resolved:
+            refreshed = snapshot(self)
+            if refreshed.remaining != checked.remaining:
+                print("Inventory changed during preparation. Deferring launches.")
+                if batch is not None:
+                    batch.changed = True
+                return False
+            checked = refreshed
+        if batch is not None:
+            batch.add(self, checked, prepared)
             return False
+
+        # Standalone calls have no shared coordinator. Only consume positive
+        # counts from a fresh report, without speculative submissions.
+        require(not create or self.controls is None, "Missing live launch coordinator")
         log = RunLog()
-        launched = []
-        if create and self.journal:
-            self.journal.begin()
+        self.stage = "库存查询"
+        launched = False
         try:
-            self.stage = "库存查询"
-            shapes = {spec.shape for spec in remaining}
-            sample = (not create or not self.controls or not self.round_number
-                      or (self.round_number - 1) % REPORT_EVERY == 0
-                      or not shapes.issubset(self.direct_shapes or {}))
-            if sample:
-                available, received_ns = self.capacity(remaining, log)
-                probe_shapes = self.shortages
-            else:
-                # Never reuse positive counts. Permit only one serial direct
-                # attempt per compartment after fresh inventory and ledger checks.
-                wait_until(self.report_not_before)
-                self.report_not_before = time.monotonic() + self.interval
-                received_ns = None
-                available = dict.fromkeys(shapes, 0)
-                probe_shapes = {sh for sh in shapes if self.direct_shapes[sh]}
+            available, received_ns = self.capacity(remaining, log)
             if not create:
                 log.add("只读检查 · 未提交创建请求")
                 if getattr(self, "limits", None) is not None:
@@ -777,41 +712,20 @@ class Deployment:
                         if not self.verify_quota(spec, log):
                             log.add("::warning::剩余配额不足或无法核实，请检查权限和已用资源。")
             else:
-                candidates = {}
-                for spec in remaining:
-                    if spec.shape in probe_shapes:
-                        candidates.setdefault(spec.shape, spec)
-                eligible = [s for s in candidates.values() if getattr(self, "quota_errors", {}).get(s.name, 0) <= 3]
-                probe = self.controls.direct(eligible) if self.controls else None
-                targets = {}
                 self.stage = "实例创建"
+                targets = {}
                 for spec in remaining:
-                    if getattr(self, "quota_errors", {}).get(spec.name, 0) > 3:
-                        available[spec.shape] = 0
-                        continue
                     fd = self.slot(spec).domain
-                    if targets.setdefault(spec.shape, fd) != fd:
+                    if targets.setdefault(spec.shape, fd) != fd or available[spec.shape] <= 0:
                         continue
-                    if spec == probe:
-                        source = "缺货直试" if sample else "跳过库存查询"
-                        log.add(f"{source} · {spec.name} · {fd or 'AUTO'}")
-                    elif available[spec.shape] <= 0:
-                        continue
-                    if self.launch(spec, prepared[spec], received_ns, log):
-                        if self.journal:
-                            self.journal.inflight = True
-                        launched.append((spec, self.accepted_response))
-                        available[spec.shape] = max(0, available[spec.shape] - 1)
+                    attempt = Attempt(self, spec, prepared[spec], self.compute, received_ns)
+                    if dispatch(self, [attempt], log):
+                        launched = True
+                        available[spec.shape] -= 1
                     else:
                         available[spec.shape] = 0
         finally:
-            for spec, response in launched:
-                slot = self.slot(spec)
-                self.ledger.accept(spec, response, slot.generation, PLACEMENTS.index(slot.domain))
-                slot.settled()
             log.flush(summary_enabled=self.stats is None)
-            if self.journal:
-                self.journal.inflight = False
         if launched:
             self.stage = "启动后核验"
             time.sleep(10)
@@ -876,6 +790,246 @@ class TrialDeployment(Deployment):
         return super().inventory(layout=layout)
 
 
+@dataclass
+class Attempt:
+    """One slot and one client. Only send() runs on a worker."""
+    plan: Deployment
+    spec: Spec
+    prepared: tuple
+    client: object
+    received_ns: int | None
+    response: object = None
+    error: Exception | None = None
+    started: int = 0
+    ended: int = 0
+
+    def reserve(self):
+        details, token = self.prepared
+        slot = self.plan.slot(self.spec)
+        self.generation, self.replay = slot.generation, bool(slot.since)
+        require(details.display_name == self.spec.name and details.compartment_id == self.plan.dest
+                and details.shape == self.spec.shape and details.fault_domain == slot.domain,
+                "Launch identity drift")
+        slot.plan(fingerprint(oci.util.to_dict(details), token))
+
+    def send(self, gate):
+        if gate:
+            gate.wait(timeout=10)
+        if self.plan.expired():
+            return
+        details, token = self.prepared
+        self.started = time.monotonic_ns()
+        try:
+            self.response = self.client.launch_instance(details, opc_retry_token=token)
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self.ended = time.monotonic_ns()
+
+    def outcome(self):
+        if not self.started:
+            return "expired"
+        if self.error is None:
+            return "accepted"
+        if isinstance(self.error, oci.exceptions.ServiceError):
+            if self.error.status == 429:
+                return "limited"
+            if no_host(self.error):
+                return "shortage"
+            if (self.error.status in (400, 403, 409) and
+                    self.error.code in ("LimitExceeded", "QuotaExceeded")):
+                return "quota"
+        return "unknown"
+
+    def record(self, log):
+        plan, spec = self.plan, self.spec
+        key = self.outcome()
+        slot = plan.slot(spec)
+        if key == "expired":
+            if not self.replay:
+                slot.settled()
+            log.add(f"{spec.name} · 临时 ARM 创建窗口已关闭，未提交。")
+            return
+        kind = {"accepted": "请求已受理，等待启动验证", "limited": "OCI 限流",
+                "shortage": "创建时主机容量不足 (OUT_OF_HOST_CAPACITY)",
+                "quota": "OCI 配额不足", "unknown": "请求未确认"}[key]
+        elapsed = (self.ended - self.started) / 1e6
+        timing = ("无报告直提" if self.received_ns is None else
+                  f"收到报告至调用 SDK {(self.started - self.received_ns) / 1e6:.3f} ms")
+        detail = plan.diagnostic(self.error) if self.error is not None else ""
+        domain = self.prepared[0].fault_domain
+        log.add(f"{LABEL[spec.shape]} · {spec.name} · {kind} · {domain or 'AUTO'} · "
+                f"第 {self.generation+1} 组 · {'原令牌复核' if self.replay else '首次提交'} · "
+                f"{timing} · SDK 请求耗时 {elapsed:.1f} ms · {detail}")
+        if plan.stats:
+            plan.stats.submission(plan.group(spec.shape), domain, elapsed, self.replay,
+                                  key == "accepted", spec.name, self.generation)
+        if key == "accepted":
+            plan.ledger.accept(spec, self.response, self.generation, PLACEMENTS.index(domain))
+            slot.settled()
+        elif key == "shortage":
+            plan.quota_errors.pop(spec.name, None)
+            slot.rejected()
+        elif key == "quota":
+            plan.quota_errors[spec.name] = plan.quota_errors.get(spec.name, 0) + 1
+            if not self.replay:
+                slot.settled()
+        # A throttle or ambiguous error keeps the original token and payload pinned.
+
+    def check_quota(self, log):
+        name, plan = self.spec.name, self.plan
+        room = plan.verify_quota(self.spec, log)
+        if not room or plan.quota_errors[name] > 3:
+            log.add(f"::warning::{name} 配额不足或待核实，本批暂停该目标。")
+            plan.quota_errors[name] = 4
+        else:
+            log.add(f"{name} · 配额仍有余量，下轮重新核验 · {plan.quota_errors[name]}/3")
+
+
+def dispatch(owner, attempts, log):
+    """Pin all requests first. Join every worker before serializing any result."""
+    jobs = [a for a in attempts if not a.plan.expired()]
+    if not jobs:
+        return []
+    require(len(jobs) <= 4 and len({a.spec.name for a in jobs}) == len(jobs)
+            and len({a.prepared[1] for a in jobs}) == len(jobs)
+            and len({id(a.client) for a in jobs}) == len(jobs), "Overlapping launch slots")
+    journal = owner.journal
+    if owner.controls:
+        require(owner.controls.live and not owner.controls.cooling()
+                and journal and journal.opened and not journal.inflight, "Unarmed launch")
+        owner.controls.submitted = True
+    for job in jobs:
+        require(job.plan.journal is journal and job.plan.controls is owner.controls,
+                "Mismatched launch controls")
+        if not hasattr(job.plan, "quota_errors"):
+            job.plan.quota_errors = {}
+        job.reserve()
+    if journal:
+        # A crash or lost acceptance receipt must leave this batch unsealed.
+        journal.inflight = True
+    if len(jobs) == 1:
+        jobs[0].send(None)
+    else:
+        gate = Barrier(len(jobs))
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            pending = [pool.submit(job.send, gate) for job in jobs]
+        for future in pending:
+            future.result()
+        starts = [j.started for j in jobs if j.started]
+        if starts:
+            log.add(f"并发提交 {len(starts)} 台 · 开始时间差 {(max(starts)-min(starts))/1e6:.2f} ms")
+    limited = [j.error for j in jobs if j.outcome() == "limited"]
+    accepted, failed_write = [], False
+    for job in jobs:
+        try:
+            job.record(log)
+        except Exception:
+            # Still attempt to persist every other success, never a blind retry.
+            failed_write = True
+        if job.outcome() == "accepted" and job.plan not in accepted:
+            accepted.append(job.plan)
+    now = time.time()
+    throttle = max(limited, key=lambda e: retry_after(e.headers, now), default=None)
+    if failed_write:
+        if throttle is not None and owner.controls:
+            owner.controls.throttle(throttle.headers)
+        raise UncertainLaunch("Launch receipt unconfirmed. Review inventory before resuming.")
+    if journal:
+        journal.inflight = False
+    if throttle is not None:
+        raise throttle
+    errors = [j.error for j in jobs if j.outcome() == "unknown"]
+    if errors:
+        raise next((err for err in errors if not transient_reason(err)), errors[0])
+    for job in jobs:
+        if job.outcome() == "quota":
+            owner.stage = "配额复核"
+            job.check_quota(log)
+    return accepted
+
+
+class LaunchBatch:
+    """One shared launch barrier for all eligible slots in both compartments."""
+    def __init__(self, owner):
+        self.owner = owner
+        self.plans = {}
+        self.changed = False
+
+    def add(self, plan, checked, prepared):
+        require(plan not in self.plans and plan.journal is self.owner.journal and
+                plan.controls is self.owner.controls, "Unrelated launch plan")
+        self.plans[plan] = (checked, prepared)
+
+    def sample(self, plan):
+        _, prepared = self.plans[plan]
+        shapes = {s.shape for s in prepared}
+        log = RunLog()
+        if (not plan.round_number or (plan.round_number - 1) % REPORT_EVERY == 0
+                or not shapes.issubset(plan.direct_shapes or {})):
+            _, received = plan.capacity(list(prepared), log)
+            return log, received
+        wait_until(plan.report_not_before)
+        plan.report_not_before = time.monotonic() + plan.interval
+        return log, None
+
+    def execute(self):
+        if self.changed or not self.plans:
+            return []
+        owner = self.owner
+        require(owner.journal is not None, "Missing launch journal")
+        owner.journal.begin()
+        owner.stage = "库存查询"
+        reports = parallel_reads(*(partial(self.sample, plan) for plan in self.plans))
+        log = RunLog()
+        jobs = []
+        for plan, (report, received) in zip(self.plans, reports, strict=True):
+            log.lines.extend(report.lines)
+            _, prepared = self.plans[plan]
+            reported = set()
+            for spec, payload in prepared.items():
+                shape = spec.shape
+                # The capacity query describes only the first slot for a shape.
+                # Other slots are independent probes, even across fault domains.
+                sampled = received is not None and shape not in reported
+                reported.add(shape)
+                if not plan.direct_shapes[shape] or getattr(plan, "quota_errors", {}).get(spec.name, 0) > 3:
+                    continue
+                if not sampled or shape in plan.shortages:
+                    reason = "缺货直试" if sampled else "独立直试"
+                    log.add(f"{reason} · {spec.name} · {payload[0].fault_domain or 'AUTO'}")
+                jobs.append(Attempt(plan, spec, payload, plan.launch_clients[spec],
+                                    received if sampled else None))
+            if plan.monitor_sizes and any(s.shape == ARM for s in prepared):
+                plan.sample_due = plan.round_number > 0 and plan.round_number % OBSERVE_EVERY == 0
+        try:
+            if not jobs:
+                return []
+            # Never bunch two groups together after a slow capacity lookup.
+            wait_until(getattr(owner, "launch_not_before", 0.0))
+            owner.stage = "实例和磁盘清单"
+            stale = [p for p, (snap, _) in self.plans.items()
+                     if time.monotonic() - snap.checked_at >= p.interval]
+            if stale:
+                fresh = parallel_reads(*(partial(snapshot, p) for p in stale))
+                for plan in stale:
+                    plan.lock_ready()
+                for plan, current in zip(stale, fresh, strict=True):
+                    if current.remaining != self.plans[plan][0].remaining:
+                        log.add("Inventory changed before dispatch. Deferring launches.")
+                        return []
+                    self.plans[plan] = (current, self.plans[plan][1])
+                if any(time.monotonic() - snap.checked_at >= p.interval
+                       for p, (snap, _) in self.plans.items()):
+                    log.add("Inventory too old. Deferring launches.")
+                    return []
+            owner.stage = "实例创建"
+            owner.launch_not_before = time.monotonic() + owner.interval
+            return dispatch(owner, jobs, log)
+        finally:
+            log.flush(summary_enabled=owner.stats is None)
+
+
 def finish_ready(owner, deployment):
     from notify import Mailer
     if not deployment.ready:
@@ -933,13 +1087,34 @@ def reconcile_plans(deployment, mode):
     from notify import Mailer
     apply = mode == "apply"
     trial = deployment.trial
-    if trial is not None and not trial.finished:
+    paired = trial is not None and not trial.finished
+    batch = LaunchBatch(deployment) if apply and getattr(deployment, "controls", None) else None
+    primary_read = None
+    if paired:
         started = time.monotonic()
         primary_read, trial_read = paired_preflight(deployment, trial)
         print(f"双区间预检耗时 {(time.monotonic()-started)*1000:.0f} ms", flush=True)
-        complete = deployment.run(apply, primary_read)
-    else:
-        complete = deployment.run(apply)
+    complete = deployment.run(apply, primary_read, batch=batch)
+    if paired:
+        print(f"独立临时 ARM · {trial.target.name} · 2 核 12 GB · 50 GB · {boot.INITIAL} → {boot.TARGET} VPU/GB")
+        try:
+            trial_done = trial.run(apply, trial_read, batch=batch)
+        finally:
+            deployment.stage = getattr(trial, "stage", "临时机核验")
+    if batch:
+        accepted = batch.execute()
+        if accepted:
+            # All acceptance receipts are durable before follow-up reads or mail.
+            deployment.stage = "启动后核验"
+            time.sleep(10)
+            for plan in accepted:
+                done = plan.inventory() == []
+                plan.lock_ready()
+                if plan is deployment:
+                    complete = done
+                else:
+                    trial_done = done
+
     verified = apply and finish_ready(deployment, deployment)
     if mode == "check":
         deployment.stage = "订阅查询"
@@ -949,11 +1124,9 @@ def reconcile_plans(deployment, mode):
         mailer.receipts.delivered()
         print("Email subscription:", "active" if active else "pending confirmation")
     primary_done = complete and verified and len(deployment.ready) == len(PLAN)
-    if trial is None or trial.finished:
+    if not paired:
         return primary_done
     try:
-        print(f"独立临时 ARM · {trial.target.name} · 2 核 12 GB · 50 GB · {boot.INITIAL} → {boot.TARGET} VPU/GB")
-        trial_done = trial.run(apply, trial_read)
         if apply and trial.ready:
             trial_done = finish_ready(deployment, trial) and trial_done
             if trial_done:

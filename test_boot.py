@@ -37,6 +37,7 @@ class InPlace(unittest.TestCase):
         d.mail_options = ({}, {})
         d.images = {p.ARM: "image", p.MICRO: "image2"}
         d.compute, d.block, d.iam, d.net = Mock(), Mock(), Mock(), Mock()
+        d.launch_clients = {spec: Mock(launch_instance=d.compute.launch_instance) for spec in p.PLAN}
         d.validate_network = Mock()
         d.report_not_before = 0.0
         d.control_receipts = self.receipts
@@ -242,6 +243,7 @@ class InPlace(unittest.TestCase):
             t = d.trial = p.TrialDeployment(d)
         t.compute, t.block, t.net, t.iam = d.compute, d.block, d.net, d.iam
         t.readers = {t.dest: d.readers[d.dest]}
+        t.launch_clients = {t.target: t.compute}
         d.inventory = Mock(return_value=list(d.plan))
         t.validate_network = Mock()
         d.run = Mock(return_value=False)

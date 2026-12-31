@@ -30,7 +30,6 @@ class Controls:
     def __init__(self, receipts, history, live):
         self.receipts = receipts
         self.live = live
-        self.turn = 0
         self.level = self.until = 0
         self.clean_passes = 0
         for marker in history:
@@ -47,15 +46,6 @@ class Controls:
                     raise ValueError("Invalid polling history")
         if PREFIX + f"recovered/{self.until}" in history:
             self.level = self.until = 0
-
-    def direct(self, candidates):
-        """At most one fallback request per compartment and round."""
-        if not self.live or self.cooling() or not candidates:
-            return None
-        selected = candidates[self.turn % len(candidates)]
-        if len(candidates) > 1:
-            self.turn += 1
-        return selected
 
     def record(self, value):
         if not self.live:

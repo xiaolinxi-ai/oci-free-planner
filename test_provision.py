@@ -45,6 +45,7 @@ class LaunchTests(unittest.TestCase):
         self.d.inventory = Mock(side_effect=self.inventory)
         self.d.image = Mock(side_effect=self.image)
         self.d.compute = Mock()
+        self.d.launch_clients = {spec: Mock(launch_instance=self.d.compute.launch_instance) for spec in p.PLAN}
         self.d.compute.create_compute_capacity_report.side_effect = self.capacity
         self.d.compute.launch_instance.side_effect = self.submit
         self.rows = [report_row(p.ARM, 1), report_row(p.MICRO, 2)]

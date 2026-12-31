@@ -24,20 +24,18 @@ class ControlTests(unittest.TestCase):
         self.history = set()
         self.receipts = Mock()
         self.receipts.save.side_effect = lambda marker, state: self.history.add(marker)
-        self.candidates = {"arm": p.PLAN[0], "amd": p.PLAN[1]}
         self.live = self.restore()
 
     def restore(self):
         return Controls(self.receipts, self.history.copy(), True)
 
-    def test_rotation_ignores_retired_trial(self):
+    def test_legacy_poll_receipts_do_not_block_launches(self):
         self.history.update({"poll/v1/pause","poll/v1/start/1","poll/v1/done/1/2"})
         c=self.restore()
-        both=list(self.candidates.values())
-        self.assertEqual([c.direct(both) for _ in range(4)],both*2)
-        self.assertIsNone(c.direct([]))
+        self.assertTrue(c.live)
+        self.assertEqual(c.cooling(), 0)
         c.throttle({})
-        self.assertIsNone(c.direct(both))
+        self.assertEqual(c.cooling(), 300)
 
     def test_unrecognized_record_fails_closed(self):
         self.history.add("poll/v1/bad")
@@ -46,7 +44,7 @@ class ControlTests(unittest.TestCase):
     def test_persistent_cooldown_honors_retry_after_and_recovers(self):
         self.live.throttle({"Retry-After":"550"})
         self.assertEqual(self.restore().cooling(), 550)
-        self.assertIsNone(self.restore().direct([p.PLAN[0]]))
+        self.assertEqual(self.restore().level, 1)
         self.now += 550
         self.restore().throttle({})
         self.assertEqual(self.restore().cooling(), 600)
@@ -79,7 +77,7 @@ class ControlTests(unittest.TestCase):
     def test_readonly_never_writes(self):
         readonly = Controls(self.receipts, set(), False)
         self.receipts.save.reset_mock()
-        self.assertIsNone(readonly.direct([p.PLAN[0]]))
+        self.assertFalse(readonly.live)
         with self.assertRaises(RuntimeError): readonly.record("invalid")
         self.receipts.save.assert_not_called()
 
@@ -97,12 +95,14 @@ class LivePathTests(unittest.TestCase):
         self.report = self.d.compute.create_compute_capacity_report
         self.enterContext(patch.object(p.time, "time", side_effect=lambda: 10000 + self.base.now))
 
-    def test_all_missing_one_alternating_attempt_per_pass(self):
+    def test_all_missing_one_attempt_per_slot_per_pass(self):
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(60)
         calls = self.submit.call_args_list
-        self.assertEqual([c.args[0].shape for c in calls], [p.ARM,p.MICRO]*30)
-        self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}),60)
+        self.assertEqual(len(calls), 180)
+        for start in range(0,180,3):
+            self.assertCountEqual([c.args[0].display_name for c in calls[start:start+3]],p.BY_NAME.keys())
+        self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}),180)
         for c in calls:
             req = c.args[0]
             self.assertEqual(req.source_details.boot_volume_vpus_per_gb,10)
@@ -128,7 +128,7 @@ class LivePathTests(unittest.TestCase):
         self.base.simulate_batch(1)
         self.submit.assert_not_called()
 
-    def test_first_amd_accepted_not_repeated_on_stale_inventory(self):
+    def test_both_amd_accepted_not_repeated_on_stale_inventory(self):
         self.base.rows[0].availability_status = "HARDWARE_NOT_SUPPORTED"
         def report(query):
             requested = {item.instance_shape for item in query.shape_availabilities}
@@ -136,8 +136,8 @@ class LivePathTests(unittest.TestCase):
                 row for row in self.base.rows if row.instance_shape in requested]))
         self.report.side_effect = report
         self.base.simulate_batch(3)
-        self.submit.assert_called_once()
-        self.assertEqual(self.submit.call_args.args[0].display_name,"sg-amd-01")
+        self.assertCountEqual([c.args[0].display_name for c in self.submit.call_args_list],
+                              ["sg-amd-01", "sg-amd-02"])
         self.assertTrue(any(key.startswith("launched/") for key in self.base.saved))
 
     def test_only_second_micro_missing(self):
@@ -151,13 +151,17 @@ class LivePathTests(unittest.TestCase):
         self.base.rows[0] = base.report_row(p.ARM,1)
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(1)
-        self.assertEqual([c.args[0].shape for c in self.submit.call_args_list], [p.ARM, p.MICRO])
+        self.assertCountEqual([c.args[0].shape for c in self.submit.call_args_list], [p.ARM,p.MICRO,p.MICRO])
 
     def test_alt_message_does_not_block_other_shape(self):
         self.base.rows = [base.report_row(p.ARM,1),base.report_row(p.MICRO,1)]
-        self.submit.side_effect = [empty_response(),None]
+        def mixed(req, **kw):
+            if req.shape == p.ARM:
+                raise empty_response()
+        self.submit.side_effect = mixed
         self.base.simulate_batch(1)
-        self.assertEqual([c.args[0].shape for c in self.submit.call_args_list],[p.ARM,p.MICRO])
+        self.assertCountEqual([c.args[0].shape for c in self.submit.call_args_list],[p.ARM,p.MICRO,p.MICRO])
+        self.assertTrue(all(self.d.ledger.watches[s].locked for s in p.PLAN[1:]))
 
     def test_permanent_failures_not_classified_as_capacity(self):
         for code,status in [("LimitExceeded",400),("QuotaExceeded",409),("NotAuthorized",403),
@@ -169,15 +173,19 @@ class LivePathTests(unittest.TestCase):
         with self.assertRaises(p.Guard): self.base.simulate_batch(1)
         self.d.controls = None
         with self.assertRaises(p.Guard): self.base.simulate_batch(1)
-        self.assertEqual(self.submit.call_count, 2)
-        self.assertEqual(len({c.kwargs["opc_retry_token"] for c in self.submit.call_args_list}), 1)
+        self.assertEqual(self.submit.call_count, 6)
+        first, second = self.submit.call_args_list[:3], self.submit.call_args_list[3:]
+        def tokens(calls):
+            return {c.args[0].display_name:c.kwargs["opc_retry_token"] for c in calls}
+        self.assertEqual(tokens(first), tokens(second))
+        self.assertEqual(len(set(tokens(first).values())),3)
 
     def test_read_switch_timeout_skips_round_only(self):
         err = subprocess.TimeoutExpired("gh",15)
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(3,[True,err,err,err,True])
         self.assertEqual(self.report.call_count,1)
-        self.assertEqual(self.submit.call_count,2)
+        self.assertEqual(self.submit.call_count,6)
         self.assertEqual(self.base.now,24)
         self.assertIn("跳过本轮",self.base.output.getvalue())
 
@@ -190,10 +198,12 @@ class LivePathTests(unittest.TestCase):
         self.base.receipts.delivered.side_effect = [subprocess.TimeoutExpired("gh",15),set()]
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(1)
-        self.submit.assert_called_once()
+        self.assertEqual(self.submit.call_count,3)
         self.assertEqual(self.base.receipts.delivered.call_count,2)
 
     def test_429_delays_following_passes_across_restart(self):
+        self.d.inventory.side_effect = lambda: [p.PLAN[0]]
+        self.base.rows = [base.report_row(p.ARM,0)]
         self.submit.side_effect = oci.exceptions.ServiceError(429,"TooManyRequests",{"Retry-After":"570"},"private")
         self.base.simulate_batch(2)
         self.submit.assert_called_once()
