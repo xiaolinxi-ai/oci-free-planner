@@ -21,7 +21,7 @@ def report_row(shape, count):
 
 class LaunchTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(p, "POLL_SECONDS", 12))
+        self.enterContext(patch.object(p, "POLL_SECONDS", (12,)))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.summary = Path(self.tmp.name) / "summary"
@@ -363,8 +363,9 @@ class BatchTests(unittest.TestCase):
 
     def test_complete_exits_without_waiting(self):
         self.check.side_effect = [False, False, True]
-        self.assertTrue(p.run_batch(None, "apply"))
-        self.assertEqual(self.now, 6)
+        with patch.object(p.random, "choice", side_effect=[5, 6, 5]):
+            self.assertTrue(p.run_batch(None, "apply"))
+        self.assertEqual(self.now, 11)
         self.assertEqual(self.check.call_count, 3)
 
     def test_no_catch_up_bursts(self):
@@ -373,8 +374,9 @@ class BatchTests(unittest.TestCase):
             self.advance(84 if len(self.starts) == 2 else 3)
             return len(self.starts) == 4
         self.check.side_effect = check
-        self.assertTrue(p.run_batch(None, "apply"))
-        self.assertEqual(self.starts, [0, 3, 87, 90])
+        with patch.object(p.random, "choice", side_effect=[5, 6, 6, 5]):
+            self.assertTrue(p.run_batch(None, "apply"))
+        self.assertEqual(self.starts, [0, 5, 89, 95])
 
     def test_manual_check_is_single_pass(self):
         p.run_batch(None, "check")
@@ -389,7 +391,7 @@ class BatchTests(unittest.TestCase):
     def test_notification_timeout_never_immediately_replayed(self):
         self.check.side_effect = [oci.exceptions.RequestException("private"), True]
         self.assertTrue(p.run_batch(SimpleNamespace(stage="邮件通知"), "apply", 2))
-        self.assertEqual(self.now, 3)
+        self.assertIn(self.now, (5, 6))
 
     def test_do_not_start_new_round_near_job_timeout(self):
         def slow(*_):

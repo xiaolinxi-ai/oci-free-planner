@@ -213,9 +213,9 @@ class LivePathTests(unittest.TestCase):
             starts.append((self.base.now, self.d.interval))
             raise empty_response()
         self.submit.side_effect = reject
-        with patch.object(p.random, "randint", return_value=18), patch.object(p, "POLL_SECONDS", 3):
+        with patch.object(p.random, "randint", return_value=18), patch.object(p, "POLL_SECONDS", (5,)):
             self.base.simulate_batch(44)
-        self.assertEqual(starts, [(576 + i * 18, 18) for i in range(10)] + [(756, 3), (759, 3)])
+        self.assertEqual(starts, [(576 + i * 18, 18) for i in range(10)] + [(756, 5), (761, 5)])
         self.assertEqual(self.report.call_count, 4)  # Initial report, then passes 33, 36 and 41.
         self.assertEqual(self.d.controls.level, 0)
         self.assertEqual(self.submit.call_args_list[0].kwargs, self.submit.call_args_list[1].kwargs)
