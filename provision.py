@@ -22,13 +22,14 @@ import recovery
 from controls import Controls, retry_after
 from attempts import Journal, Slot, UncertainLaunch, fingerprint, PLACEMENTS
 from metrics import BatchStats
+from workflow_switch import SwitchAccessError, SwitchReadError, WorkflowSwitch
 
 REGION = "ap-singapore-2"
 LOCAL_TIME = timezone(timedelta(hours=8))
 ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
-POLL_SECONDS = 5
+POLL_SECONDS = 3
 RECOVERY_SECONDS = (16, 20)
 REPORT_EVERY = 5
 OBSERVE_EVERY = 10
@@ -142,7 +143,7 @@ def inventory_group(*queries):
 
 def parallel_reads(*reads):
     # All futures finish before the caller can touch any launch or receipt state.
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=min(7, len(reads))) as pool:
         pending = [pool.submit(read) for read in reads]
     # All reads have settled. A concurrent failure must not hide a 429.
     limited = [err for task in pending if isinstance(err := task.exception(), oci.exceptions.ServiceError)
@@ -248,6 +249,20 @@ def paired_preflight(owner, trial):
     return primary, extra
 
 
+@dataclass(frozen=True)
+class InventoryReaders:
+    # The three independent lists can paginate concurrently. No two workers
+    # use the same client, including when the root and destination differ.
+    compute: oci.core.ComputeClient
+    boot: oci.core.BlockstorageClient
+    volumes: oci.core.BlockstorageClient
+
+    def queries(self, compartment, ad):
+        return [(self.compute.list_instances, dict(compartment_id=compartment, keep_terminal=True)),
+                (self.volumes.list_volumes, dict(compartment_id=compartment)),
+                (self.boot.list_boot_volumes, dict(compartment_id=compartment, availability_domain=ad))]
+
+
 class Deployment:
     # Only a prior verified trial can be excluded from the new slot's 50 GB budget.
     protected = None
@@ -287,11 +302,12 @@ class Deployment:
         self.ledger = LaunchLedger(self.dest, Receipts())
         self.control_receipts = self.ledger.receipts
         self.monitor_sizes = True
+        self.scopes = {self.root, self.dest}
         self.init_readers(auth, kw)
         self.guard_net = oci.core.VirtualNetworkClient(auth, **kw)
+        self.guard_rules = oci.core.VirtualNetworkClient(auth, **kw)
         self.work = oci.work_requests.WorkRequestClient(auth, **kw)
         self.limits = oci.limits.LimitsClient(auth, **kw)
-        self.scopes = {self.root, self.dest}
         self.children = {self.dest} - {self.root}
         self.trial = TrialDeployment(self)
         self.children.add(self.trial.dest)
@@ -302,13 +318,22 @@ class Deployment:
         self.block = oci.core.BlockstorageClient(auth, **kw)
         self.net = oci.core.VirtualNetworkClient(auth, **kw)
         self.iam = oci.identity.IdentityClient(auth, **kw)
+        self.readers = {self.dest: InventoryReaders(
+            self.compute, self.block, oci.core.BlockstorageClient(auth, **kw))}
+        if self.root in self.scopes and self.root != self.dest:
+            self.readers[self.root] = InventoryReaders(
+                oci.core.ComputeClient(auth, **kw), oci.core.BlockstorageClient(auth, **kw),
+                oci.core.BlockstorageClient(auth, **kw))
 
     def validate_network(self):
-        subnet = self.guard_net.get_subnet(self.subnet).data
+        subnet_result, rule_result = parallel_reads(
+            partial(self.guard_net.get_subnet, self.subnet),
+            partial(self.guard_rules.get_security_list, self.sl))
+        subnet = subnet_result.data
         require(subnet.lifecycle_state == "AVAILABLE"
                 and subnet.compartment_id == self.root and subnet.security_list_ids == [self.sl]
                 and subnet.prohibit_public_ip_on_vnic is False, "Subnet drift")
-        rules = self.guard_net.get_security_list(self.sl).data.ingress_security_rules
+        rules = rule_result.data.ingress_security_rules
         require(len(rules) == 1 and rules[0].protocol == "6"
                 and ipaddress.IPv4Network(rules[0].source).prefixlen == 32, "SSH rule drift")
         ports = rules[0].tcp_options.destination_port_range
@@ -322,15 +347,17 @@ class Deployment:
         self.tombstones = {}
         self.terminal_vms = []
         settling = False
-        for index, comp in enumerate(sorted(self.scopes)):
-            queries = [(self.compute.list_instances, dict(compartment_id=comp, keep_terminal=True)),
-                       (self.block.list_volumes, dict(compartment_id=comp))]
-            if layout and index == 0:
-                queries.append((self.iam.list_compartments, dict(
-                    compartment_id=self.root, compartment_id_in_subtree=True, access_level="ANY")))
-            instances, extra_volumes, *compartments = inventory_group(*queries)
-            if layout and index == 0:
-                require({c.id for c in compartments[0]} == self.children, "Compartment layout changed")
+        require(set(self.readers) == self.scopes, "Inventory scope mismatch")
+        scopes = sorted(self.scopes)
+        queries = [q for comp in scopes for q in self.readers[comp].queries(comp, self.ad)]
+        if layout:
+            queries.append((self.iam.list_compartments, dict(
+                compartment_id=self.root, compartment_id_in_subtree=True, access_level="ANY")))
+        results = inventory_group(*queries)
+        if layout:
+            require({c.id for c in results.pop()} == self.children, "Compartment layout changed")
+        for index, comp in enumerate(scopes):
+            instances, extra_volumes, boots = results[index*3:index*3+3]
             require(not extra_volumes, "Extra block storage")
             for vm in instances:
                 if vm.lifecycle_state in ("TERMINATED", "DELETED"):
@@ -365,7 +392,7 @@ class Deployment:
                 if vm.lifecycle_state == "RUNNING":
                     require(metadata.get("ssh_authorized_keys", "").split()[:2] == key(spec).split()[:2], "SSH key drift")
                 vms[n] = vm
-            for d in rows(self.block.list_boot_volumes, availability_domain=self.ad, compartment_id=comp):
+            for d in boots:
                 if comp == self.dest and d.lifecycle_state == "TERMINATING":
                     settling = True
                     continue
@@ -817,6 +844,7 @@ class TrialDeployment(Deployment):
         require(len({key(s).split()[1] for s in specs}) == len(specs), "Repeated SSH key")
         self.init_readers(*owner.mail_options)
         self.guard_net = owner.guard_net
+        self.guard_rules = owner.guard_rules
         self.ready = {}
         self.images = owner.images
         self.report_not_before = 0.0
@@ -906,7 +934,9 @@ def reconcile_plans(deployment, mode):
     apply = mode == "apply"
     trial = deployment.trial
     if trial is not None and not trial.finished:
+        started = time.monotonic()
         primary_read, trial_read = paired_preflight(deployment, trial)
+        print(f"双区间预检耗时 {(time.monotonic()-started)*1000:.0f} ms", flush=True)
         complete = deployment.run(apply, primary_read)
     else:
         complete = deployment.run(apply)
@@ -942,21 +972,17 @@ def wait_until(deadline):
         time.sleep(remaining)
 
 
-def workflow_active():
-    # Re-read the workflow state so disabling it stops the in-flight batch too.
-    response = subprocess.run(
-        ["gh", "api", f"repos/{secret('GITHUB_REPOSITORY')}/actions/workflows/provision.yml",
-         "--jq", ".state"], check=True, text=True, capture_output=True, timeout=15,
-        env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"],
-             "GH_TOKEN": secret("GH_TOKEN"), "GH_PROMPT_DISABLED": "1"})
-    return response.stdout.strip() == "active"
+def workflow_active(deployment):
+    if getattr(deployment, "switch", None) is None:
+        deployment.switch = WorkflowSwitch(secret("GITHUB_REPOSITORY"), secret("GH_TOKEN"))
+    return deployment.switch.active()
 
 
 def read_switch(deployment, mode, deadline):
     """False means disabled. None means fail closed for this pass only."""
     for attempt in range(len(RETRY_DELAYS) + 1):
         try:
-            if mode == "apply" and not workflow_active():
+            if mode == "apply" and not workflow_active(deployment):
                 return False
             receipts = getattr(deployment, "control_receipts", None)
             if receipts and deployment.controls is None:
@@ -985,8 +1011,9 @@ def read_switch(deployment, mode, deadline):
                         deployment.trial.upgrades = deployment.upgrades
                     deployment.trial.finished = deployment.trial.done_key in history
             return True
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
-            if re.search(r"HTTP (401|403|404)\b", str(exc.stderr)):
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError,
+                SwitchReadError, http_errors.RequestException) as exc:
+            if re.search(r"HTTP (401|403|404|429)\b", str(getattr(exc, "stderr", ""))):
                 print("::error::GitHub 权限或工作流配置异常，暂停本批。")
                 raise
             if attempt == len(RETRY_DELAYS) or time.monotonic() + RETRY_DELAYS[attempt] >= deadline:
@@ -1033,9 +1060,16 @@ def _batch(deployment, mode, passes):
             if attempt == 0:
                 # read_switch restores any cross-run throttle before the first poll.
                 slow = bool(controls and controls.level)
+                switch = getattr(deployment, "switch", None)
                 if slow:
                     interval = random.randint(*RECOVERY_SECONDS)
-                    deadline = round_start + interval
+                elif switch:
+                    interval = max(interval, switch.floor)
+                deadline = round_start + interval
+                if switch and (number <= 2 or number % 30 == 0 or switch.floor):
+                    result = "304" if switch.unchanged else "200"
+                    print(f"GitHub 开关已核验 · HTTP {result}"
+                          + (" · 降低 GitHub API 用量" if switch.floor else ""))
                 if deployment is not None:
                     deployment.round_number = number
                     deployment.interval = interval
@@ -1101,7 +1135,7 @@ if __name__ == "__main__":
         if completed and mode == "apply":
             with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
                 out.write("complete=true\n")
-    except (Guard, UncertainLaunch) as ex:
+    except (Guard, UncertainLaunch, SwitchAccessError) as ex:
         print("Safety check:", ex)
         sys.exit(1)
     except oci.exceptions.ServiceError as ex:

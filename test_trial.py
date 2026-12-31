@@ -23,7 +23,7 @@ class TemporarySlot(unittest.TestCase):
                      compute=Mock(),net=Mock(),block=Mock(),iam=Mock(),images={p.ARM:'img'},
                      control_receipts=Mock(),mail_options=({},{}),run=Mock(return_value=False),ready={})
         self.owner.dest="main"
-        self.owner.guard_net=Mock()
+        self.owner.guard_net, self.owner.guard_rules = Mock(), Mock()
         self.owner.validate_network=Mock()
         self.owner.inventory=Mock(return_value=list(p.PLAN))
         with patch.object(p.Deployment,"init_readers"):
@@ -39,7 +39,8 @@ class TemporarySlot(unittest.TestCase):
         t.ledger.restore(set())
         t.iam.list_compartments.return_value=page([N(id=c,lifecycle_state='ACTIVE') for c in t.children])
         t.compute.list_instances.return_value=page([])
-        t.block.list_volumes.return_value=page([])
+        t.readers = {t.dest: p.InventoryReaders(t.compute, t.block, Mock())}
+        t.readers[t.dest].volumes.list_volumes.return_value=page([])
         t.block.list_boot_volumes.return_value=page([])
         self.capacity=t.compute.create_compute_capacity_report
         self.submit=t.compute.launch_instance
@@ -99,24 +100,27 @@ class TemporarySlot(unittest.TestCase):
         self.submit.assert_not_called()
 
     def test_failed_group_read_blocks_all_following_checks(self):
-        self.t.block.list_volumes.side_effect = TimeoutError()
+        self.t.readers["extra"].volumes.list_volumes.side_effect = TimeoutError()
         with self.assertRaises(TimeoutError):
             self.t.run(True)
-        self.t.block.list_boot_volumes.assert_not_called()
+        self.t.block.list_boot_volumes.assert_called_once()
         self.capacity.assert_not_called()
         self.submit.assert_not_called()
 
     def test_inventory_checks_every_compartment_and_page_before_launch(self):
         t = self.t
         t.scopes = {"extra", "root"}
-        t.block.list_volumes.side_effect = [
-            page([]), N(data=[], next_page="next"), page([N(lifecycle_state="AVAILABLE")])]
+        root = t.readers["root"] = p.InventoryReaders(Mock(), Mock(), Mock())
+        root.compute.list_instances.return_value = page([])
+        root.boot.list_boot_volumes.return_value = page([])
+        root.volumes.list_volumes.side_effect = [
+            N(data=[], next_page="next"), page([N(lifecycle_state="AVAILABLE")])]
         with self.assertRaisesRegex(p.Guard, "Extra block storage"):
             t.run(True)
-        self.assertEqual([c.kwargs["compartment_id"] for c in t.compute.list_instances.call_args_list],
-                         ["extra", "root"])
+        t.compute.list_instances.assert_called_once_with(compartment_id="extra")
+        root.compute.list_instances.assert_called_once_with(compartment_id="root")
         t.iam.list_compartments.assert_called_once()
-        self.assertEqual(t.block.list_volumes.call_args.kwargs["page"], "next")
+        self.assertEqual(root.volumes.list_volumes.call_args.kwargs["page"], "next")
         self.capacity.assert_not_called()
         self.submit.assert_not_called()
 

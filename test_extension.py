@@ -152,11 +152,12 @@ class VerifiedSecond(unittest.TestCase):
         fx.setUp()
         self.addCleanup(fx.doCleanups)
         d = fx.d
-        d.guard_net = Mock()
+        d.guard_net, d.guard_rules = Mock(), Mock()
         with patch.dict(os.environ, OCI_TRIAL_COMPARTMENT="trial", OCI_TRIAL_UNTIL="9999999999",
                         OCI_TRIAL_TARGET=p.SECOND.name), patch.object(p.Deployment, "init_readers"):
             t = d.trial = p.TrialDeployment(d)
         t.compute, t.block, t.net, t.iam = d.compute, d.block, d.net, d.iam
+        t.readers = {t.dest: d.readers[d.dest]}
         d.inventory = Mock(return_value=list(d.plan))
         d.run = Mock(return_value=False)
         t.compute.create_compute_capacity_report.return_value.data.shape_availabilities.pop()

@@ -41,7 +41,8 @@ class InPlace(unittest.TestCase):
         d.report_not_before = 0.0
         d.control_receipts = self.receipts
         d.iam.list_compartments.return_value = page(*(N(id=c, lifecycle_state="ACTIVE") for c in d.children))
-        d.block.list_volumes.return_value = page()
+        d.readers = {d.dest: p.InventoryReaders(d.compute, d.block, Mock())}
+        d.readers[d.dest].volumes.list_volumes.return_value = page()
         d.compute.create_compute_capacity_report.return_value = N(data=N(shape_availabilities=[
             p.m.CapacityReportShapeAvailability(instance_shape=p.ARM, available_count=1, availability_status="AVAILABLE"),
             p.m.CapacityReportShapeAvailability(instance_shape=p.MICRO, available_count=2, availability_status="AVAILABLE")]))
@@ -235,11 +236,12 @@ class InPlace(unittest.TestCase):
 
     def test_trial_cannot_finish_until_verified_even_at_cutoff(self):
         d = self.d
-        d.guard_net = Mock()
+        d.guard_net, d.guard_rules = Mock(), Mock()
         with patch.dict(os.environ, OCI_TRIAL_COMPARTMENT="trial", OCI_TRIAL_UNTIL="9999999999"), \
              patch.object(p.Deployment, "init_readers"):
             t = d.trial = p.TrialDeployment(d)
         t.compute, t.block, t.net, t.iam = d.compute, d.block, d.net, d.iam
+        t.readers = {t.dest: d.readers[d.dest]}
         d.inventory = Mock(return_value=list(d.plan))
         t.validate_network = Mock()
         d.run = Mock(return_value=False)

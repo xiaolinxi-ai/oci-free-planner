@@ -5,7 +5,7 @@ import os
 import threading
 from types import SimpleNamespace as N
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import oci
 import provision as p
@@ -48,13 +48,14 @@ class PairedPolling(unittest.TestCase):
         d.guard_net.get_subnet.return_value = N(data=N(lifecycle_state="AVAILABLE", compartment_id="root",
             security_list_ids=["rule"], prohibit_public_ip_on_vnic=False))
         rule = N(protocol="6", source="192.0.2.1/32", tcp_options=N(destination_port_range=N(min=22, max=22)))
-        d.guard_net.get_security_list.return_value = N(data=N(ingress_security_rules=[rule]))
+        d.guard_rules.get_security_list.return_value = N(data=N(ingress_security_rules=[rule]))
         d.images.update({p.ARM:"arm-image", p.MICRO:"micro-image"})
         for x in [d, self.t]:
             x.iam.list_compartments.return_value = page(*(N(id=c, lifecycle_state="ACTIVE") for c in d.children))
-            x.compute.list_instances.return_value = page()
-            x.block.list_volumes.return_value = page()
-            x.block.list_boot_volumes.return_value = page()
+            for reader in x.readers.values():
+                reader.compute.list_instances.return_value = page()
+                reader.volumes.list_volumes.return_value = page()
+                reader.boot.list_boot_volumes.return_value = page()
             x.compute.create_compute_capacity_report.side_effect = self.report
             x.compute.launch_instance.side_effect = self.reject
 
@@ -93,13 +94,59 @@ class PairedPolling(unittest.TestCase):
             self.assertFalse(self.batch())
         self.assertEqual([e for _, e, _ in self.trace], ["main", "sg-arm-01", "extra", "sg-arm-trial-01"])
         d.guard_net.get_subnet.assert_called_once_with("subnet")
-        d.guard_net.get_security_list.assert_called_once_with("rule")
+        d.guard_rules.get_security_list.assert_called_once_with("rule")
         d.iam.list_compartments.assert_called_once()
         t.iam.list_compartments.assert_not_called()
-        self.assertEqual(d.compute.list_instances.call_count, 2)
+        d.compute.list_instances.assert_called_once_with(compartment_id="main")
+        d.readers["root"].compute.list_instances.assert_called_once_with(compartment_id="root")
         t.compute.list_instances.assert_called_once_with(compartment_id="extra")
 
-    def test_five_second_starts_and_every_tenth_sample_after_both_plans(self):
+    def test_all_twelve_preflight_queries_overlap_with_separate_clients(self):
+        d, t = self.d, self.t
+        clients = [d.guard_net, d.guard_rules, d.iam]
+        methods = [d.guard_net.get_subnet, d.guard_rules.get_security_list, d.iam.list_compartments]
+        for scope in (*d.readers.values(), *t.readers.values()):
+            clients.extend([scope.compute, scope.boot, scope.volumes])
+            methods.extend([scope.compute.list_instances, scope.boot.list_boot_volumes,
+                            scope.volumes.list_volumes])
+        self.assertEqual(len(set(clients)), 12)
+        barrier = threading.Barrier(12, timeout=5)
+        def overlap(*args, **kwargs):
+            barrier.wait()
+            return DEFAULT
+        for method in methods:
+            method.side_effect = overlap
+        self.assertFalse(self.batch())
+        for method in methods:
+            method.assert_called_once()
+        self.assertEqual(self.d.compute.launch_instance.call_count, 1)
+        self.assertEqual(self.t.compute.launch_instance.call_count, 1)
+
+    def test_root_boot_page_429_stops_both_and_overrides_other_failures(self):
+        root = self.d.readers["root"]
+        root.boot.list_boot_volumes.side_effect = [N(data=[], next_page="2"), throttled(630)]
+        self.d.guard_rules.get_security_list.side_effect = throttled(400)
+        self.t.compute.list_instances.side_effect = TimeoutError()
+        self.batch(4)
+        self.assertEqual(root.boot.list_boot_volumes.call_count, 2)
+        self.assertEqual(root.boot.list_boot_volumes.call_args.kwargs["page"], "2")
+        self.assertEqual(self.d.controls.until, 10630)
+        self.assertFalse(self.trace)
+
+    def test_primary_launch_429_never_submits_trial(self):
+        self.d.compute.launch_instance.side_effect = throttled(480)
+        self.batch(4)
+        self.assertEqual(self.d.controls.until, 10480)
+        self.d.compute.launch_instance.assert_called_once()
+        self.t.compute.launch_instance.assert_not_called()
+
+    def test_github_budget_floor_applies_to_both_plans(self):
+        self.d.switch = N(floor=5, unchanged=False)
+        self.batch(3)
+        for names in [{s.name for s in p.PLAN}, {p.EXTRA.name}]:
+            self.assertEqual([t for _, name, t in self.trace if name in names], [0, 5, 10])
+
+    def test_three_second_starts_and_every_tenth_sample_after_both_plans(self):
         self.assertFalse(self.batch(21))
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 21)
         samples = [i for i, (_, kind, _) in enumerate(self.trace) if kind == "sample"]
@@ -109,7 +156,7 @@ class PairedPolling(unittest.TestCase):
             self.assertEqual([n for n, k, _ in self.trace if k == label], [1,6,11,16,21])
         for names in [{s.name for s in p.PLAN}, {p.EXTRA.name}]:
             starts = [stamp for _, kind, stamp in self.trace if kind in names]
-            self.assertEqual([b-a for a,b in zip(starts,starts[1:])], [5]*20)
+            self.assertEqual([b-a for a,b in zip(starts,starts[1:])], [3]*20)
         self.assertEqual(self.t.compute.launch_instance.call_count, 21)
         self.assertEqual(self.d.compute.launch_instance.call_count, 21)
 
@@ -119,7 +166,8 @@ class PairedPolling(unittest.TestCase):
             shape_config=N(ocpus=2, memory_in_gbs=12), metadata={}, id="new"))]
         self.assertFalse(self.batch())
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 2)
-        self.assertEqual(self.d.compute.list_instances.call_count, 4)
+        self.assertEqual(self.d.compute.list_instances.call_count, 2)
+        self.assertEqual(self.d.readers["root"].compute.list_instances.call_count, 2)
         self.t.compute.launch_instance.assert_not_called()
         self.d.compute.launch_instance.assert_called_once()
 
@@ -143,7 +191,7 @@ class PairedPolling(unittest.TestCase):
     def test_slowest_parallel_429_overrides_timeout_and_stops_both(self):
         self.d.guard_net.get_subnet.side_effect = throttled(330)
         self.d.compute.list_instances.side_effect = TimeoutError("private")
-        self.t.block.list_volumes.side_effect = throttled(540)
+        self.t.readers["extra"].volumes.list_volumes.side_effect = throttled(540)
         self.assertFalse(self.batch(4))
         self.assertFalse(self.trace)
         self.assertEqual(self.d.controls.until, 10540)
@@ -162,8 +210,8 @@ class PairedPolling(unittest.TestCase):
             self.assertEqual([t for _, k, t in self.trace if k == kind], [300,388,480])
         for names in [{s.name for s in p.PLAN}, {p.EXTRA.name}]:
             self.assertEqual([t for _, k, t in self.trace if k in names],
-                             [300,316,336,352,372,388,408,424,444,460,480,485])
-        self.assertEqual((self.d.interval, self.t.interval, self.d.controls.level), (5,5,0))
+                             [300,316,336,352,372,388,408,424,444,460,480,483])
+        self.assertEqual((self.d.interval, self.t.interval, self.d.controls.level), (3,3,0))
 
     def test_second_429_during_recovery_extends_shared_cooldown(self):
         self.d.guard_net.get_subnet.side_effect = throttled(0)
@@ -183,19 +231,19 @@ class PairedPolling(unittest.TestCase):
         for deployment in [self.d, self.t]:
             self.assertEqual(deployment.compute.launch_instance.call_count, 2)
 
-    def test_read_retries_fit_inside_five_second_pass(self):
+    def test_read_retries_fit_inside_three_second_pass(self):
         self.t.compute.list_instances.side_effect = [TimeoutError(), TimeoutError(), page()]
         self.batch(2)
         self.assertEqual(self.t.compute.list_instances.call_count, 3)
-        self.assertEqual([t for _, label, t in self.trace if label == p.EXTRA.name], [5])
-        self.assertEqual([t for _, label, t in self.trace if label == p.PLAN[0].name], [5])
+        self.assertEqual([t for _, label, t in self.trace if label == p.EXTRA.name], [3])
+        self.assertEqual([t for _, label, t in self.trace if label == p.PLAN[0].name], [3])
 
     def test_stale_trial_read_after_slow_primary_is_discarded(self):
         def slow(*args, **kw):
-            self.advance(5)
+            self.advance(3)
             return self.reject(*args, **kw)
         self.d.compute.launch_instance.side_effect = slow
-        self.t.block.list_volumes.side_effect = [page(), page(N(lifecycle_state="AVAILABLE"))]
+        self.t.readers["extra"].volumes.list_volumes.side_effect = [page(), page(N(lifecycle_state="AVAILABLE"))]
         with self.assertRaisesRegex(p.Guard, "Extra block storage"):
             self.batch()
         self.assertEqual(self.t.compute.list_instances.call_count, 2)
@@ -279,20 +327,20 @@ class PairedPolling(unittest.TestCase):
         self.assertEqual(self.d.controls.level, 1)
         self.assertEqual(self.t.compute.launch_instance.call_count, 2)
         self.assertEqual(self.d.compute.launch_instance.call_count, 2)
-        self.assertEqual(self.d.controls.until, 10365)
-        self.now = 364
+        self.assertEqual(self.d.controls.until, 10363)
+        self.now = 362
         self.d.controls = None
         self.batch()
         self.assertEqual(self.t.compute.launch_instance.call_count, 2)
         self.assertEqual(self.d.compute.launch_instance.call_count, 2)
-        self.now = 365
+        self.now = 363
         self.batch()
         calls = self.t.compute.launch_instance.call_args_list
         self.assertEqual(calls[1], calls[2])
         self.assertEqual(self.d.stats.groups["A1 2/12","FAULT-DOMAIN-1"].replay, 1)
 
     def test_unsampled_round_still_checks_expiry_and_network(self):
-        self.t.stop_at = 10005
+        self.t.stop_at = 10003
         self.batch(4)
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 4)
         self.assertEqual(self.t.compute.launch_instance.call_count, 1)
