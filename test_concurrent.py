@@ -57,11 +57,11 @@ class FourSlots(TestCase):
             gate.wait()
             reject()
         self.respond = simultaneous
-        with patch.object(p.random, "choice", side_effect=[6, 5]*10+[6]):
+        with patch.object(p.random, "choice", side_effect=[5, 4]*10+[5]):
             self.fx.batch(21)
         self.assertEqual(set(self.calls), set(self.slots))
         for calls in self.calls.values():
-            self.assertEqual([t for _, _, t in calls], [11*(i//2) + 6*(i%2) for i in range(21)])
+            self.assertEqual([t for _, _, t in calls], [9*(i//2) + 5*(i%2) for i in range(21)])
         self.assertNotEqual(self.calls[p.PLAN[1]][0][1], self.calls[p.PLAN[2]][0][1])
         self.assertEqual(len({t for calls in self.calls.values() for t, _, _ in calls}), 84)
         self.assertEqual(self.d.journal.slots[p.EXTRA.name].generation, 22)
