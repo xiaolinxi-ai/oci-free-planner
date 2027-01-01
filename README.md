@@ -99,7 +99,7 @@ with If-Match. The compartment cap for both temporary slots is now 6 OCPUs,
 36 GB and 100 GB. If all five VMs are present the total can reach 10 A1 OCPUs,
 60 GB of A1 memory and 300 GB of disk. PAYG charges can apply.
 
-Normal resize attempts are at least five seconds apart. HTTP 429 backs off for
+Normal resize attempts are at least three seconds apart. HTTP 429 backs off for
 60, 120, 240, 480 or 960 seconds, honoring any longer Retry-After value. An
 explicit capacity rejection permits another guarded attempt. Only a fresh
 synchronous denial with the same instance ETag allows skipping a redundant work
