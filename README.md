@@ -103,8 +103,10 @@ Normal resize attempts are at least three seconds apart. HTTP 429 backs off for
 60, 120, 240, 480 or 960 seconds, honoring any longer Retry-After value. An
 explicit capacity rejection permits another guarded attempt. Only a fresh
 synchronous denial with the same instance ETag allows skipping a redundant work
-request list. Each pass rechecks the original instance, configuration, tag and
-attached boot volume and submits with If-Match. An accepted or
+request list. After a denial the runner uses three independent SDK sessions
+to check the original instance, its boot attachment and disk concurrently.
+Every check must pass before a single If-Match update. A concurrent 429 takes
+priority over other read failures and the longest Retry-After wins. An accepted or
 uncertain write, including an interrupted open batch, leaves future passes in
 monitor-only mode until confirmed. Review an unresolved receipt against OCI
 work requests before any manual recovery. No automatic stop, termination,

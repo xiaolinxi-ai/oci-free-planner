@@ -1,4 +1,5 @@
 """Dedicated, serialized, one-way A1 resize. No instance creation or termination."""
+from functools import partial
 import ipaddress
 import math
 import os
@@ -12,7 +13,7 @@ from oci._vendor.requests.exceptions import RequestException
 
 from controls import retry_after
 from notify import Mailer, Receipts
-from provision import ARM, REGION, SECOND, LaunchLedger, key, require, rows, secret
+from provision import ARM, REGION, SECOND, LaunchLedger, key, parallel_reads, require, rows, secret
 from recovery import Watch, digest, work_items
 from workflow_switch import WorkflowSwitch
 
@@ -119,6 +120,7 @@ class Resize:
                 self.dest not in (auth["tenancy"], secret("OCI_COMPARTMENT")), "Wrong location")
         opts = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(6, 22))
         self.co = oci.core.ComputeClient(auth, **opts)
+        self.attachments = oci.core.ComputeClient(auth, **opts)
         self.net = oci.core.VirtualNetworkClient(auth, **opts)
         self.bs = oci.core.BlockstorageClient(auth, **opts)
         self.wr = oci.work_requests.WorkRequestClient(auth, **opts)
@@ -131,7 +133,7 @@ class Resize:
                 "Missing resize journal")
         store.rev = revision
         self.gate = Gate(store, self.vm, store.delivered())
-        self.target = None
+        self.target = self.original_disk = None
         self.not_before = 0.0
         self.rejected = None
         self.failures = 0
@@ -145,7 +147,17 @@ class Resize:
                        if v.display_name == SECOND.name]
             require(len(matches) == 1 and digest(matches[0]) == self.vm, "Unrecognized target")
             self.target = matches[0]
-        read = self.co.get_instance(self.target)
+        # Parallelize only reads. Each worker uses its own SDK session. Pin just the
+        # original disk ID; re-read the live attachment and disk on every attempt.
+        read_vm = partial(self.co.get_instance, self.target)
+        read_links = partial(rows, self.attachments.list_boot_volume_attachments,
+                             compartment_id=self.dest, availability_domain=self.ad,
+                             instance_id=self.target)
+        if previous and self.original_disk:
+            read, links, boot = parallel_reads(
+                read_vm, read_links, partial(self.bs.get_boot_volume, self.original_disk))
+        else:
+            read, links, boot = read_vm(), None, None
         vm = read.data
         require(digest(vm.id) == self.vm and vm.display_name == SECOND.name
                 and vm.compartment_id == self.dest and vm.availability_domain == self.ad
@@ -157,15 +169,20 @@ class Resize:
             return None
         size = vm.shape_config.ocpus, vm.shape_config.memory_in_gbs
         require(size in (SOURCE, GOAL), "Unexpected shape configuration")
-        attached = [b for b in rows(self.co.list_boot_volume_attachments, compartment_id=self.dest,
-                    availability_domain=self.ad, instance_id=vm.id) if b.lifecycle_state == "ATTACHED"]
+        if links is None:
+            links = read_links()
+        attached = [b for b in links if b.lifecycle_state == "ATTACHED"]
         require(len(attached) == 1 and attached[0].instance_id == vm.id and
                 digest(attached[0].boot_volume_id) == self.disk, "Original boot disk not attached")
-        disk = self.bs.get_boot_volume(attached[0].boot_volume_id).data
-        require(digest(disk.id) == self.disk and disk.compartment_id == self.dest
+        if boot is None:
+            boot = self.bs.get_boot_volume(attached[0].boot_volume_id)
+        disk = boot.data
+        require(disk.id == attached[0].boot_volume_id and digest(disk.id) == self.disk
+                and disk.compartment_id == self.dest
                 and disk.availability_domain == self.ad and disk.size_in_gbs == SECOND.gb
                 and disk.vpus_per_gb == 120 and disk.lifecycle_state == "AVAILABLE",
                 "Unexpected boot disk configuration")
+        self.original_disk = disk.id
         # A synchronous capacity denial didn't start a work request. The same
         # original RUNNING resource must still have the same ETag. Use If-Match
         # at the write boundary. Always reconcile jobs after an uncertain result,

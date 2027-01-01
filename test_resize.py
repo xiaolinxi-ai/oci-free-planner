@@ -3,6 +3,7 @@ import os
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace as N
 from unittest.mock import Mock, patch
 
@@ -35,6 +36,7 @@ class ResizeTests(unittest.TestCase):
         x.vm, x.disk = r.digest("vm"), r.digest("disk")
         x.until, x.not_before, x.first_goal = 10000, 0, None
         x.target, x.failures, x.rejected = None, 0, None
+        x.original_disk, x.attachments = None, Mock()
         x.gate = r.Gate(self.store, x.vm, self.history)
         x.co, x.wr, x.bs, x.net = Mock(), Mock(), Mock(), Mock()
         x.mailer, x.switch = Mock(), Mock()
@@ -50,7 +52,7 @@ class ResizeTests(unittest.TestCase):
         x.co.list_instances.return_value = page(self.vm)
         x.co.get_instance.return_value = N(data=self.vm, headers={"etag":"current"})
         self.att = N(instance_id="vm", lifecycle_state="ATTACHED", boot_volume_id="disk")
-        x.co.list_boot_volume_attachments.return_value = page(self.att)
+        x.attachments.list_boot_volume_attachments.return_value = page(self.att)
         x.bs.get_boot_volume.return_value = N(data=N(id="disk", size_in_gbs=50,
             vpus_per_gb=120, compartment_id=x.dest, availability_domain=x.ad,
             lifecycle_state="AVAILABLE"))
@@ -217,6 +219,45 @@ class ResizeTests(unittest.TestCase):
             self.x.run(True)
         self.assertGreaterEqual(len(starts), 4)
         self.assertTrue(all(y - x >= 3 for x,y in zip(starts, starts[1:])))
+
+    def test_after_denial_three_reads_must_all_finish_before_a_write(self):
+        self.x.co.update_instance.side_effect = busy()
+        self.x.step(True)
+        self.advance(3)
+        gate = Barrier(3, timeout=3)
+        def concurrent(method):
+            def read(*a, **kw):
+                gate.wait()
+                self.x.co.update_instance.assert_called_once()
+                return method.return_value
+            return read
+        for method in (self.x.co.get_instance, self.x.attachments.list_boot_volume_attachments,
+                       self.x.bs.get_boot_volume):
+            method.side_effect = concurrent(method)
+        self.x.step(True)
+        self.assertEqual(self.x.co.update_instance.call_count, 2)
+
+    def test_parallel_read_throttle_beats_timeout_and_honors_longest_retry_after(self):
+        self.x.co.update_instance.side_effect = busy()
+        self.x.step(True)
+        self.advance(3)
+        self.x.co.get_instance.side_effect = TimeoutError()
+        self.x.bs.get_boot_volume.side_effect = busy(429, "Busy", {"Retry-After": "171"})
+        self.x.attachments.list_boot_volume_attachments.side_effect = busy(
+            429, "Busy", {"Retry-After": "121"})
+        with patch.object(r, "BATCH_SECONDS", 10):
+            self.x.run(True)
+        self.assertEqual(self.x.gate.until,1174)
+        self.x.co.update_instance.assert_called_once()
+
+    def test_parallel_disk_drift_blocks_write_on_unchanged_vm(self):
+        self.x.co.update_instance.side_effect = busy()
+        self.x.step(True)
+        self.advance(3)
+        self.x.bs.get_boot_volume.return_value.data.vpus_per_gb = 10
+        with self.assertRaises(Guard):
+            self.x.step(True)
+        self.x.co.update_instance.assert_called_once()
 
     def test_429_respects_retry_after_across_runner_boundaries(self):
         self.x.co.update_instance.side_effect = busy(429,"Slow down",{"Retry-After":"92"})
