@@ -1,0 +1,88 @@
+name: OCI trial 02 resize
+run-name: A1 trial 02 / ${{ inputs.mode || 'scheduled' }}
+on:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        required: true
+        default: check
+        options: [check, apply]
+
+permissions: {}
+concurrency:
+  group: oci-original-trial-02-resize
+  cancel-in-progress: false
+
+jobs:
+  resize:
+    if: >-
+      github.repository_id == vars.ALLOWED_REPOSITORY_ID &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.visibility == 'public' &&
+      (inputs.mode == 'check' || vars.RESIZE_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    permissions:
+      actions: read
+      contents: read
+      statuses: write
+    outputs:
+      complete: ${{ steps.resize.outputs.complete }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install verified OCI SDK
+        run: >-
+          python -m pip install --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r requirements.txt
+      - name: Run offline guard tests
+        run: python -m unittest
+      - name: Verify original VM and monitor the 4 OCPU 24 GB resize
+        id: resize
+        env:
+          RESIZE_MODE: ${{ vars.RESIZE_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.mode == 'apply') && 'apply' || 'check' }}
+          RESIZE_REVISION: ${{ vars.RESIZE_REVISION }}
+          NOTICE_REVISION: ${{ vars.NOTICE_REVISION }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_SIGNING_KEY: ${{ secrets.OCI_SIGNING_KEY }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT }}
+          OCI_AD: ${{ secrets.OCI_AD }}
+          OCI_SUBNET: ${{ secrets.OCI_SUBNET }}
+          OCI_TRIAL_COMPARTMENT: ${{ secrets.OCI_TRIAL_COMPARTMENT }}
+          OCI_TRIAL_UNTIL: ${{ secrets.OCI_TRIAL_UNTIL }}
+          SSH_TRIAL_2: ${{ secrets.SSH_TRIAL_2 }}
+          OCI_NOTICE_TOPIC: ${{ secrets.OCI_NOTICE_TOPIC }}
+          OCI_NOTICE_ENDPOINT: ${{ secrets.OCI_NOTICE_ENDPOINT }}
+          OCI_NOTICE_SUBSCRIPTION: ${{ secrets.OCI_NOTICE_SUBSCRIPTION }}
+          GH_TOKEN: ${{ github.token }}
+        run: python -u resize.py
+
+  stop:
+    name: Disable only the resize workflow
+    needs: resize
+    if: needs.resize.outputs.complete == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Stop after notification or cutoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          api="repos/$GITHUB_REPOSITORY/actions/workflows/resize.yml"
+          gh api --method PUT "$api/disable"
+          for n in 1 2 3 4; do
+            if [[ "$(gh api "$api" --jq .state)" == disabled_manually ]]; then exit 0; fi
+            sleep 3
+          done
+          exit 1

@@ -76,3 +76,41 @@ Each live batch opens a journal on the receipt revision before submitting. It sa
 Each verified instance gets a separate OCI Notifications email with its name and public IPv4 address. Only a single matching, confirmed email subscription is accepted. Pending confirmation does not block provisioning. The next run checks again and sends outstanding notifications for ready instances.
 
 An opaque commit status on a fixed revision records each accepted message across runs. After confirming those receipts, a runner skips repeated notification lookups for the same set of ready primary VMs. The status contains no IP address, email address or resource identifier. Acceptance by OCI does not guarantee inbox delivery. A crash between publication and recording a receipt can result in a duplicate. The workflow does not need mailbox access.
+
+## Independent resize of the second temporary A1
+
+The launch workflow still polls the three main slots every three seconds. Its
+completion receipts keep both temporary slots out of the launch queue. A separate
+`resize.yml` workflow serializes 30-minute batches. GitHub schedules a successor
+every ten minutes, and only one pending run can wait. Runner startup, GitHub
+scheduling and slow API calls can add gaps. A resize has no effect on the launch
+workflow's enable switch or concurrency group.
+
+The resize runner uses the existing trial cutoff and operator, a separate
+`RESIZE_ENABLED` switch, and a fixed `RESIZE_REVISION` for its journal. Keep this
+revision unchanged between releases. The initial VM and boot disk binding and mail
+receipts stay on `NOTICE_REVISION`. A live pass requires a verified launch receipt,
+matching instance and boot disk hashes, the dedicated defined tag, original SSH
+public key, the expected compartment, AD and A1 shape, its 50 GB 120 VPU/GB disk,
+RUNNING state and no open work. A time-limited tag-based policy grants only
+UpdateInstance for that tagged resource in the trial compartment in Singapore West.
+The API permits other edits. This runner sends only a 4 OCPU / 24 GB shape config
+with If-Match. The compartment cap for both temporary slots is now 6 OCPUs,
+36 GB and 100 GB. If all five VMs are present the total can reach 10 A1 OCPUs,
+60 GB of A1 memory and 300 GB of disk. PAYG charges can apply.
+
+Normal resize attempts are at least ten seconds apart. HTTP 429 backs off for
+60, 120, 240, 480 or 960 seconds, honoring any longer Retry-After value. An
+explicit capacity rejection permits another guarded attempt. An accepted or
+uncertain write, including an interrupted open batch, leaves future passes in
+monitor-only mode until confirmed. Review an unresolved receipt against OCI
+work requests before any manual recovery. No automatic stop, termination,
+replacement or downgrade of a VM is implemented.
+
+Two stable checks of 4/24 and RUNNING plus completion of any known work request
+precede the email. A separate delivery receipt suppresses repeat sends after
+acknowledgment. If notification is unresolved, only delivery is retried.
+After success and notification acceptance, or at the end of the attempt window
+with no outstanding write, the workflow disables only itself. The source VM
+reboots when OCI applies the resize. The other VM and the three main slots are
+independent. Use the manual `check` mode for read-only verification.

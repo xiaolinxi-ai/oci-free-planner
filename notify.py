@@ -57,7 +57,7 @@ class Receipts:
                     description="Notification accepted" if state == "success" else "Sending notification")
         if context.startswith("launched/"):
             body["description"] = "Instance launch recorded"
-        elif context.startswith(("poll/", "attempt/v2/", "vm/v3/", "boot/v1/")):
+        elif context.startswith(("resize/v1/", "poll/", "attempt/v2/", "vm/v3/", "boot/v1/")):
             body["description"] = "Polling control checkpoint"
         for delay in (0, 2, 5):
             if delay:
@@ -95,14 +95,16 @@ class Mailer:
         ensure(sub.lifecycle_state in ("PENDING", "ACTIVE"))
         return sub.lifecycle_state == "ACTIVE"
 
-    def send(self, ready, *, upgrade_warning=False):
+    def send(self, ready, *, upgrade_warning=False, resized=False):
+        ensure(not (upgrade_warning and resized))
         if not ready:
             return True
         done = self.receipts.delivered()
         for instance_id, (name, address) in ready.items():
             # Nothing about the instance or recipient goes into the commit status.
             marker = hashlib.sha256(f"{self.subscription}/{instance_id}".encode()).hexdigest()[:32]
-            context = ("notify-disk/" if upgrade_warning else "notify/") + marker
+            prefix = "notify-disk/" if upgrade_warning else "notify-resize/" if resized else "notify/"
+            context = prefix + marker
             if context in done:
                 continue
             ip = ipaddress.IPv4Address(address)
@@ -121,6 +123,12 @@ class Mailer:
                     body=f"实例名称：{name}\n公网 IPv4：{ip}\n区域：新加坡西区\n"
                          "启动盘升至 120 VPU/GB 时未能确认结果。实例已保留，脚本会自动复查原盘。"
                          "同一实例的升档异常仅提醒一次。")
+            if resized:
+                message = oci.ons.models.MessageDetails(
+                    title=f"OCI resize complete - {name} - 4 OCPUs / 24 GB",
+                    body=f"实例 {name} 原地升配成功。\n公网 IPv4 为 {ip}\n区域为新加坡西区。\n"
+                         "已核实原实例正在运行，配置为 4 OCPU、24 GB 内存，原启动盘已连接。\n"
+                         "本实例的升配请求已停止，其他实例的创建任务独立运行。")
             reply = self.ons.publish_message(self.topic, message, message_type="RAW_TEXT")
             ensure(reply.data.message_id)
             self.receipts.save(context, "success")

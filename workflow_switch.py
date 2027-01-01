@@ -4,10 +4,13 @@ from oci._vendor.requests import Session
 
 
 class WorkflowSwitch:
-    def __init__(self, repo, token):
+    def __init__(self, repo, token, workflow="provision.yml"):
+        if workflow not in ("provision.yml", "resize.yml"):
+            raise ValueError("Unknown workflow")
+        self.path = ".github/workflows/" + workflow
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             raise ValueError("Invalid repository")
-        self.url = f"https://api.github.com/repos/{repo}/actions/workflows/provision.yml"
+        self.url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}"
         self.session = Session()
         self.session.trust_env = False
         self.session.headers.update({"Authorization": f"Bearer {token}",
@@ -37,7 +40,7 @@ class WorkflowSwitch:
             data = response.json()
         except ValueError:
             raise SwitchReadError() from None
-        if not isinstance(data, dict) or data.get("path") != ".github/workflows/provision.yml":
+        if not isinstance(data, dict) or data.get("path") != self.path:
             raise SwitchReadError()
         if data.get("state") != "active":
             return False
