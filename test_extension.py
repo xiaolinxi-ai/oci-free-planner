@@ -77,8 +77,7 @@ class TrialPair(unittest.TestCase):
 
     def test_completed_trials_leave_three_parallel_targets_on_shorter_interval(self):
         self.history.add(self.t.done_key)
-        with patch.object(p.random, "choice", side_effect=[3, 4, 3, 4, 3]):
-            self.fx.batch(5)
+        self.fx.batch(5)
         self.assertTrue(self.t.finished)
         self.launch.assert_not_called()
         self.t.compute.create_compute_capacity_report.assert_not_called()
@@ -86,7 +85,7 @@ class TrialPair(unittest.TestCase):
         self.t.compute.update_instance.assert_not_called()
         for spec in p.PLAN:
             self.assertEqual([t for _, name, t in self.fx.trace if name == spec.name],
-                             [0, 3, 7, 10, 14])
+                             [0, 3, 6, 9, 12])
 
     def test_second_only_uses_new_key_and_no_additional_security_group(self):
         self.fx.batch(11)

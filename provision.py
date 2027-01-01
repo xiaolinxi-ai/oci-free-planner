@@ -30,7 +30,7 @@ LOCAL_TIME = timezone(timedelta(hours=8))
 ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
-POLL_SECONDS = (3, 4)
+POLL_SECONDS = 3
 RECOVERY_SECONDS = (16, 20)
 REPORT_EVERY = 5
 OBSERVE_EVERY = 10
@@ -274,7 +274,7 @@ class Deployment:
     stop_at = None
     controls = None
     journal = None
-    interval = POLL_SECONDS[0]
+    interval = POLL_SECONDS
     tombstones = None
     monitor_sizes = False
     round_number = 0
@@ -1219,7 +1219,7 @@ def _batch(deployment, mode, passes):
             break
         wait_until(deadline)
         round_start = time.monotonic()
-        interval = POLL_SECONDS[0]
+        interval = POLL_SECONDS
         stamp = datetime.now(LOCAL_TIME).isoformat(timespec="seconds")
         deadline = round_start + interval
         for attempt in range(len(RETRY_DELAYS) + 1):
@@ -1237,8 +1237,8 @@ def _batch(deployment, mode, passes):
                 if slow:
                     interval = random.randint(*RECOVERY_SECONDS)
                 else:
-                    # Draw once per round. Both compartments and all retries share it.
-                    interval = max(random.choice(POLL_SECONDS), switch.floor if switch else 0)
+                    # Both compartments and their read retries share one round deadline.
+                    interval = max(POLL_SECONDS, switch.floor if switch else 0)
                 deadline = round_start + interval
                 if switch and (number <= 2 or number % 30 == 0 or switch.floor):
                     result = "304" if switch.unchanged else "200"

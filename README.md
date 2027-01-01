@@ -1,6 +1,6 @@
 # OCI free instance plan
 
-A small infrastructure deployment for Singapore West. It targets a new pass every 3–4 seconds and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs and their boot performance are verified, OCI has accepted their notifications and the extra launch and disk verification are complete or its window closed without a launch.
+A small infrastructure deployment for Singapore West. It targets a new pass every 3 seconds and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs and their boot performance are verified, OCI has accepted their notifications and the extra launch and disk verification are complete or its window closed without a launch.
 
 | Shape | Quantity | Configuration | Boot disk per VM |
 | --- | ---: | --- | ---: |
@@ -53,7 +53,7 @@ For LimitExceeded or QuotaExceeded the operator reads the relevant CPU, memory a
 
 ## Timing and recovery
 
-Each normal round randomly selects a target interval of 3 or 4 seconds shared by all eligible slots. Read retries share the same deadline. A monotonic clock keeps launch groups at least the selected interval apart and prevents catch-up bursts. A batch has a 61-minute budget of at most 360 passes. Workload, throttling, startup and queuing can lengthen intervals. A separate delayed job queues one successor after ten minutes. Hourly scheduling remains a fallback. The production concurrency group allows only one running job with one pending successor. The reconcile job runs even while the delayed job shows Waiting.
+All eligible slots share a three-second target interval during normal operation. Read retries share the same deadline. A monotonic clock keeps launch groups at least the target interval apart and prevents catch-up bursts. A batch has a 61-minute budget of at most 360 passes. Workload, throttling, startup and queuing can lengthen intervals. A separate delayed job queues one successor after ten minutes. Hourly scheduling remains a fallback. The production concurrency group allows only one running job with one pending successor. The reconcile job runs even while the delayed job shows Waiting.
 
 Read-only mode `check` runs once and checks quota visibility. When armed, `apply-once` runs one live pass and `apply-sample` runs up to eight. Neither queues its own successor. Use `apply` for sustained operation or `resume` for a delayed restart. Disabling the workflow stops future passes.
 
