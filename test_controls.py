@@ -258,6 +258,8 @@ class LivePathTests(unittest.TestCase):
     def test_check_mode_keeps_quota_checks_without_capacity_reports(self):
         self.d.mail_options = ({},{})
         self.d.limits = Mock()
+        self.d.limit_clients = tuple(Mock(get_resource_availability=self.d.limits.get_resource_availability)
+                                     for _ in range(3))
         self.d.limits.get_resource_availability.return_value.data.available = 200
         with patch("notify.Mailer"):
             p.run_batch(self.d, "check")
@@ -267,6 +269,8 @@ class LivePathTests(unittest.TestCase):
 
     def test_direct_no_quota_reads_for_host_shortage(self):
         self.d.limits = Mock()
+        self.d.limit_clients = tuple(Mock(get_resource_availability=self.d.limits.get_resource_availability)
+                                     for _ in range(3))
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(11)
         self.d.limits.get_resource_availability.assert_not_called()

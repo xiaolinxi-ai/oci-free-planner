@@ -4,6 +4,7 @@ import random
 import sys
 import hashlib
 import ipaddress
+import math
 import re
 import subprocess
 import time
@@ -31,6 +32,7 @@ ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
 POLL_SECONDS = (3.5, 4.0)
+QUOTA_SECONDS = 15
 BATCH_SIZE = 360
 RETRY_DELAYS = (2, 5)
 READ_STAGES = {"网络校验", "实例和磁盘清单", "镜像查询", "订阅查询"}
@@ -297,7 +299,9 @@ class Deployment:
         self.guard_net = oci.core.VirtualNetworkClient(auth, **kw)
         self.guard_rules = oci.core.VirtualNetworkClient(auth, **kw)
         self.work = oci.work_requests.WorkRequestClient(auth, **kw)
-        self.limits = oci.limits.LimitsClient(auth, **kw)
+        # Dedicated sessions for simultaneous core, memory and disk quota reads.
+        self.limit_clients = tuple(oci.limits.LimitsClient(
+            auth, **{**kw, "timeout": (2, 4)}) for _ in range(3))
         self.children = {self.dest} - {self.root}
         self.trial = TrialDeployment(self)
         self.children.add(self.trial.dest)
@@ -508,18 +512,22 @@ class Deployment:
         else:
             required = [("compute", "standard-e2-micro-core-count", 1)]
         required.append(("block-storage", "total-storage-gb", spec.gb))
+        reads = [partial(self.limit_clients[i].get_resource_availability,
+                         service, name, self.dest, availability_domain=self.ad)
+                 for i, (service, name, _) in enumerate(required)]
+        try:
+            results = parallel_reads(*reads)
+        except oci.exceptions.ServiceError as exc:
+            if exc.status == 429:
+                raise
+            log.add(f"配额复核失败 · {spec.name} · {self.diagnostic(exc)}")
+            return False
         ok = True
-        for service, name, need in required:
-            try:
-                info = self.limits.get_resource_availability(
-                    service, name, self.dest, availability_domain=self.ad).data
-            except oci.exceptions.ServiceError as exc:
-                if exc.status == 429:
-                    raise
-                log.add(f"配额复核失败 · {name} · {self.diagnostic(exc)}")
-                return False
-            left = info.available
-            if type(left) not in (int, float):
+        for (_, name, need), response in zip(required, results, strict=True):
+            info = getattr(response, "data", None)
+            left = getattr(info, "available", None)
+            if type(left) not in (int, float) or not math.isfinite(left):
+                log.add(f"配额值无法核实 · {spec.name} · {name}")
                 return False
             log.add(f"配额复核 · {name} · 剩余 {left} · 需要 {need}")
             ok = ok and left >= need
@@ -605,7 +613,7 @@ class Deployment:
         log = RunLog()
         log.add("只读检查 · 未提交创建请求")
         try:
-            if getattr(self, "limits", None) is not None:
+            if getattr(self, "limit_clients", None) is not None:
                 self.stage = "配额复核"
                 verified = set()
                 for spec in remaining:
@@ -627,7 +635,7 @@ class TrialDeployment(Deployment):
         self.dest = secret("OCI_TRIAL_COMPARTMENT")
         require(self.dest not in owner.scopes, "Extra compartment must be separate")
         self.scopes = {self.dest}
-        self.limits = getattr(owner, "limits", None)
+        self.limit_clients = getattr(owner, "limit_clients", None)
         self.work = getattr(owner, "work", None)
         self.children = owner.children
         self.stop_at = int(secret("OCI_TRIAL_UNTIL"))
@@ -686,6 +694,7 @@ class Attempt:
     def reserve(self):
         details, token = self.prepared
         slot = self.plan.slot(self.spec)
+        require(slot.quota_due is None, "Quota verification still pending")
         self.generation, self.replay = slot.generation, bool(slot.since)
         require(details.display_name == self.spec.name and details.compartment_id == self.plan.dest
                 and details.shape == self.spec.shape and details.fault_domain == slot.domain,
@@ -753,22 +762,95 @@ class Attempt:
             plan.ledger.accept(spec, self.response, self.generation, PLACEMENTS.index(domain))
             slot.settled()
         elif key == "shortage":
-            plan.quota_errors.pop(spec.name, None)
             slot.rejected()
         elif key == "quota":
-            plan.quota_errors[spec.name] = plan.quota_errors.get(spec.name, 0) + 1
+            # Persist a hold even when a sibling returns 429 or an uncertain response.
+            slot.quota_due = time.monotonic() + QUOTA_SECONDS
             if not self.replay:
                 slot.settled()
         # A throttle or ambiguous error keeps the original token and payload pinned.
 
-    def check_quota(self, log):
-        name, plan = self.spec.name, self.plan
-        room = plan.verify_quota(self.spec, log)
-        if not room or plan.quota_errors[name] > 3:
-            log.add(f"::warning::{name} 配额不足或待核实，本批暂停该目标。")
-            plan.quota_errors[name] = 4
+
+def quota_holds(owner):
+    """Only missing, unlocked slots need a headroom check. Never launch from a timer."""
+    if not getattr(owner, "journal", None):
+        return
+    for plan in (owner, getattr(owner, "trial", None)):
+        if plan is None or getattr(plan, "finished", False) or plan.expired():
+            continue
+        for spec in plan.plan:
+            slot = plan.slot(spec)
+            if slot.quota_due is not None and spec not in plan.ledger.known:
+                yield plan, spec, slot
+
+
+def probe_quota(owner, held, log, *, baseline=False):
+    """A fresh denial always waits for a later check, even if OCI reads lag."""
+    owner.stage = "配额复核"
+    checked = {}
+    for plan, spec, slot in held:
+        if plan.expired():
+            continue
+        key = (plan, spec.shape, spec.gb)
+        if key not in checked:
+            started = time.monotonic()
+            try:
+                room = plan.verify_quota(spec, log)
+            except (http_errors.RequestException, oci.exceptions.ServiceError,
+                    TimeoutError, ConnectionError) as exc:
+                if getattr(exc, "status", None) == 429:
+                    raise
+                room = False
+                log.add(f"{spec.name} · 配额读取中断，未放行。")
+            checked[key] = (started, room)
+        started, room = checked[key]
+        if room and not baseline:
+            slot.quota_due = None
+            log.add(f"{spec.name} · 配额恢复，立即回到正常创建队列。")
         else:
-            log.add(f"{name} · 配额仍有余量，下轮重新核验 · {plan.quota_errors[name]}/3")
+            slot.quota_due = started + QUOTA_SECONDS
+            log.add(f"{spec.name} · 等待配额确认，{QUOTA_SECONDS} 秒后复查。")
+
+
+def recheck_due(owner):
+    now = time.monotonic()
+    held = [(p, s, slot) for p, s, slot in quota_holds(owner) if slot.quota_due <= now]
+    if not held:
+        return False
+    # Persist the next deadline even across batches with no eligible launches.
+    owner.journal.begin()
+    log = RunLog()
+    try:
+        probe_quota(owner, held, log)
+        return any(slot.quota_due is None for _, _, slot in held)
+    finally:
+        log.flush(summary_enabled=False)
+
+
+def wait_for_pass(owner, deadline):
+    """Use idle time for due reads. Late probes run before the next preflight."""
+    controls = getattr(owner, "controls", None)
+    while controls and controls.live and not controls.cooling() and time.monotonic() < deadline:
+        due = min((slot.quota_due for _, _, slot in quota_holds(owner)), default=deadline)
+        if due >= deadline:
+            break
+        wait_until(due)
+        if time.monotonic() >= deadline or not read_switch(owner, "apply", deadline):
+            break
+        try:
+            recovered = recheck_due(owner)
+            # If all launches were paused, start a fresh guarded pass immediately.
+            # Never shorten a live group interval or a slow recovery stage.
+            if (recovered and not controls.recovery_window()
+                    and not getattr(getattr(owner, "switch", None), "floor", 0)
+                    and time.monotonic() >= getattr(owner, "launch_not_before", 0)):
+                return
+        except oci.exceptions.ServiceError as exc:
+            if exc.status != 429:
+                raise
+            controls.throttle(exc.headers)
+            break
+    wait_until(deadline)
 
 
 def dispatch(owner, attempts, log):
@@ -786,8 +868,6 @@ def dispatch(owner, attempts, log):
     for job in jobs:
         require(job.plan.journal is journal and job.plan.controls is owner.controls,
                 "Mismatched launch controls")
-        if not hasattr(job.plan, "quota_errors"):
-            job.plan.quota_errors = {}
         job.reserve()
     # A crash or lost acceptance receipt must leave this batch unsealed.
     journal.inflight = True
@@ -831,10 +911,9 @@ def dispatch(owner, attempts, log):
     errors = [j.error for j in jobs if j.outcome() == "unknown"]
     if errors:
         raise next((err for err in errors if not transient_reason(err)), errors[0])
-    for job in jobs:
-        if job.outcome() == "quota":
-            owner.stage = "配额复核"
-            job.check_quota(log)
+    denied = [(j.plan, j.spec, j.plan.slot(j.spec)) for j in jobs if j.outcome() == "quota"]
+    if denied:
+        probe_quota(owner, denied, log, baseline=True)
     return accepted
 
 
@@ -857,7 +936,7 @@ class LaunchBatch:
         jobs = [Attempt(plan, spec, payload, plan.launch_clients[spec])
                 for plan, (_, prepared) in self.plans.items()
                 for spec, payload in prepared.items()
-                if getattr(plan, "quota_errors", {}).get(spec.name, 0) <= 3]
+                if plan.slot(spec).quota_due is None]
         if not jobs:
             return []
         require(owner.journal is not None, "Missing launch journal")
@@ -1063,7 +1142,7 @@ def _batch(deployment, mode, passes):
         if max(deadline, time.monotonic()) >= cutoff:
             print("Batch time budget reached. Leaving remaining checks to the next run.")
             break
-        wait_until(deadline)
+        wait_for_pass(deployment, deadline)
         round_start = time.monotonic()
         interval = round(random.uniform(*POLL_SECONDS), 3)
         stamp = datetime.now(LOCAL_TIME).isoformat(timespec="seconds")
@@ -1108,6 +1187,8 @@ def _batch(deployment, mode, passes):
                 controls.submitted = False
             start = time.monotonic()
             try:
+                if mode == "apply":
+                    recheck_due(deployment)
                 complete = reconcile(deployment, mode)
             except (http_errors.RequestException, oci.exceptions.ServiceError,
                     TimeoutError, ConnectionError) as exc:

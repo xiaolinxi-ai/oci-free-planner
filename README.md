@@ -49,7 +49,9 @@ The runner logs elapsed preflight time, the interval between the first SDK calls
 
 Every 30 rounds and at batch completion the summary groups the two AMD Micro slots together and separates A1 sizes. It counts actual launch attempts, including token replays, accepted requests, explicit capacity denials and launch throttles. The log also records throttles during reads. Lifecycle figures cover new acceptances and pending work from prior batches. A terminated VM may also count as a failed launch. Only verified running instances count as started.
 
-For LimitExceeded or QuotaExceeded the operator reads the relevant CPU, memory and storage headroom using GetResourceAvailability in the affected compartment. A shortage or failed verification holds that slot for the batch. Verified remaining capacity permits at most three retries on subsequent passes. Service quotas do not establish free billing allowances.
+After LimitExceeded or QuotaExceeded, only that slot waits. The runner checks its compartment and availability domain using GetResourceAvailability for compute and storage in parallel. The first reading records conditions at denial. Follow-up checks target 15-second intervals until every required value is sufficient. Missing, invalid and failed reads keep the hold. Identical simultaneous AMD checks share one result. A pending timer survives a runner change through a quota/v1 receipt saved before closing the launch journal. No polling read changes the token.
+
+Recovery immediately returns the slot to the first eligible pass, including a fresh inventory, the normal launch spacing and all duplicate guards. Timers cannot write to OCI. In-flight calls, runner changes and throttling may delay probes. The same 429 cooldown applies to quota and work-request reads. A host capacity error alone never starts quota checks. Service quotas do not establish free billing allowances.
 
 ## Timing and recovery
 
@@ -63,7 +65,13 @@ Read retries wait 2 and then 5 seconds, only when the delay fits before the shar
 
 ## Preventing duplicate launches
 
-An accepted LaunchInstance call starts provisioning. It does not mean the VM is running. The runner records the slot, generation and digests of the instance and work request identifiers in append-only vm/v3 receipts. It never publishes raw identifiers or failure messages. The dedicated operator needs only ListWorkRequests for this check in the two target compartments.
+An accepted LaunchInstance call starts provisioning. It does not mean the VM is running. The runner records the slot, generation and digests of the instance and work request identifiers in append-only vm/v3 receipts. It never publishes raw identifiers or failure messages. ListWorkRequests determines the lifecycle outcome. Only after a matched, finished FAILED launch does the runner call ListWorkRequestErrors. The optional detail lookup cannot unlock a slot. A 429 suspends the runner before it retires the failed attempt.
+
+With the 3072-bit RSA public key in OCI_DIAGNOSTIC_PUBLIC_KEY the runner logs an allowlisted code and encrypted diagnostic records. Each record contains the request ID, available instance ID, generation, timestamps, error code and up to 4,096 characters of the message. At most 32 errors over eight pages are recorded per lookup. Logs follow the repository retention setting. Keep the private key only on the operator machine. To inspect a completed run locally, pipe its log to the decoder in a private terminal.
+
+```sh
+gh run view RUN_ID --log | python diagnostics.py /path/to/local-private-key.pem
+```
 
 Every slot keeps its existing retry token until an explicit host-capacity rejection or a confirmed asynchronous launch failure. For asynchronous failures the runner requires two clean inventories at least ten seconds apart with no matching active instance or unaccounted disk, and a finished FAILED LaunchInstance work request for the correct compartment and instance or exact work request ID. Only then does it record the failure and advance that slot once. A later pass starts again with network, storage, quota guards and current inventory. The temporary deadline remains in force. Legacy A1 acceptance records require a unique terminated VM matching compartment, availability domain, shape, size and acceptance timestamp before work verification. The earlier records stay intact.
 

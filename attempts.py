@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import math
 import re
 import time
 
@@ -32,6 +33,8 @@ class Slot:
     since: int = 0
     signature: str = ""
     pinned: int | None = None
+    # A monotonic read deadline, never part of a launch fingerprint.
+    quota_due: float | None = None
 
     @property
     def domain(self):
@@ -129,6 +132,18 @@ class Journal:
             raise UncertainLaunch("Slot count changed")
         self.slots = {name: Slot.decode(value) for name, value in zip(self.names, encoded)}
         self.prefix = PREFIX + str(self.seq)
+        # A separate receipt preserves v2 tokens, even with five long pinned slots.
+        prefix = f"quota/v1/{self.seq-1}/"
+        timers = [key[len(prefix):] for key in history if key.startswith(prefix)]
+        if timers:
+            if (len(timers) != 1 or not ends or
+                    len(timers[0].split("_")) != len(self.names) or
+                    not re.fullmatch(r"[0-9]{1,14}(?:_[0-9]{1,14})*", timers[0])):
+                raise UncertainLaunch("Invalid quota timers")
+            now, wall = time.monotonic(), time.time()
+            for name, value in zip(self.names, timers[0].split("_"), strict=True):
+                if int(value):
+                    self.slots[name].quota_due = now + max(0, int(value) / 1000 - wall)
 
     def begin(self):
         if not self.opened:
@@ -138,5 +153,13 @@ class Journal:
     def seal(self):
         if self.opened and not self.inflight:
             values = "_".join(self.slots[k].encode() for k in self.names)
+            deadlines = [self.slots[k].quota_due for k in self.names]
+            if any(t is not None for t in deadlines):
+                now, wall = time.monotonic(), time.time()
+                timers = "_".join("0" if t is None else
+                                  str(math.ceil(1000 * (wall + max(0, t - now))))
+                                  for t in deadlines)
+                self.receipts.save(f"quota/v1/{self.seq}/{timers}", "success")
+            # Save the close last. A lost timer write must leave the journal open.
             self.receipts.save(self.prefix + "/" + values, "success")
             self.opened = False

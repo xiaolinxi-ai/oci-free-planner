@@ -176,7 +176,8 @@ class FourSlots(TestCase):
             raise oci.exceptions.ServiceError(400, "LimitExceeded", {}, "hidden")
         self.respond = mixed
         self.fx.batch(2)
-        self.d.limits.get_resource_availability.assert_not_called()
+        for client in self.d.limit_clients:
+            client.get_resource_availability.assert_not_called()
         self.assertEqual(self.d.controls.until, 10330)
         self.assertEqual([len(self.calls[s]) for s in self.slots], [1]*4)
 

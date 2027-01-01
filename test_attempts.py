@@ -71,6 +71,8 @@ class PlacementTests(unittest.TestCase):
         self.addCleanup(self.base.doCleanups)
         self.d = self.base.d
         self.d.limits = Mock()
+        self.d.limit_clients = tuple(Mock(get_resource_availability=self.d.limits.get_resource_availability)
+                                     for _ in range(3))
         self.d.control_receipts = self.base.receipts
         self.submit = self.d.compute.launch_instance
         self.capacity = self.d.compute.create_compute_capacity_report
@@ -112,15 +114,29 @@ class PlacementTests(unittest.TestCase):
         self.base.simulate_batch(1)
         self.assertEqual(self.submit.call_count,4)
 
-    def test_recheck_quota_and_hold_after_three_retries(self):
+    def test_repeated_quota_responses_require_a_fresh_probe_without_batch_lockout(self):
         self.submit.side_effect = oci.exceptions.ServiceError(400,"LimitExceeded",{},"private")
         ra=self.d.limits.get_resource_availability
         ra.return_value=N(data=N(available=200))
-        self.base.simulate_batch(7)
-        self.assertEqual(ra.call_count,12)
-        self.assertEqual(self.submit.call_count,4)
+        with patch.object(p, "POLL_SECONDS", (3.75, 3.75)):
+            self.base.simulate_batch(21)
+        # t=0,15,30,45,60,75. One immediate diagnostic and five rechecks
+        # in addition to subsequent denials. No three-retry ceiling.
+        self.assertEqual(ra.call_count, 3 * (6 + 5))
+        self.assertEqual(self.submit.call_count, 6)
         self.assertEqual(len({c.kwargs["opc_retry_token"] for c in self.submit.call_args_list}),1)
         self.assertNotIn("private",self.base.output.getvalue())
+
+    def test_wakes_immediately_if_last_remaining_slot_recovers_between_rounds(self):
+        self.submit.side_effect = [oci.exceptions.ServiceError(400, "QuotaExceeded", {}, "private"),
+                                   self.empty]
+        self.d.limits.get_resource_availability.side_effect = lambda *a, **kw: N(
+            data=N(available=200 if self.base.now >= 15 else 0))
+        with patch.object(p, "POLL_SECONDS", (3.5, 3.5)):
+            self.base.simulate_batch(6)
+        self.assertEqual(self.base.now, 15)
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(self.submit.call_args_list[0].kwargs, self.submit.call_args_list[1].kwargs)
 
     def test_real_or_unverifiable_quota_stops_slot(self):
         self.submit.side_effect=oci.exceptions.ServiceError(400,"QuotaExceeded",{},"private")
