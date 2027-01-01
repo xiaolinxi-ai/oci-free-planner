@@ -160,12 +160,12 @@ class PairedPolling(unittest.TestCase):
         for spec in (*p.PLAN, p.EXTRA):
             self.assertEqual([t for _, name, t in self.trace if name == spec.name], [0, 5, 9])
 
-    def test_four_to_five_second_starts_and_every_tenth_sample_after_both_plans(self):
-        self.assertEqual(p.POLL_SECONDS, (4, 5))
-        with patch.object(p.random, "choice", side_effect=[4, 5]*10+[4]) as delay:
+    def test_three_to_four_second_starts_and_every_tenth_sample_after_both_plans(self):
+        self.assertEqual(p.POLL_SECONDS, (3, 4))
+        with patch.object(p.random, "choice", side_effect=[3, 4]*10+[3]) as delay:
             self.assertFalse(self.batch(21))
             self.assertEqual(delay.call_count, 21)
-            delay.assert_called_with((4, 5))
+            delay.assert_called_with((3, 4))
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 21)
         samples = [i for i, (_, kind, _) in enumerate(self.trace) if kind == "sample"]
         self.assertEqual([self.trace[i][0] for i in samples], [10,20])
@@ -176,7 +176,7 @@ class PairedPolling(unittest.TestCase):
             self.assertEqual([n for n, k, _ in self.trace if k == label], [1,6,11,16,21])
         for spec in (*p.PLAN,p.EXTRA):
             starts = [stamp for _, kind, stamp in self.trace if kind == spec.name]
-            self.assertEqual([b-a for a,b in zip(starts,starts[1:])], [4, 5]*10)
+            self.assertEqual([b-a for a,b in zip(starts,starts[1:])], [3, 4]*10)
         self.assertEqual(self.t.compute.launch_instance.call_count, 21)
         self.assertEqual(self.d.compute.launch_instance.call_count, 63)
 
@@ -224,7 +224,7 @@ class PairedPolling(unittest.TestCase):
         self.d.controls = None
         self.now = 300
         with patch.object(p.random, "randint", side_effect=[16, 20] * 5) as jitter:
-            with patch.object(p.random, "choice", side_effect=[4, 5]) as normal:
+            with patch.object(p.random, "choice", side_effect=[3, 4]) as normal:
                 self.batch(12)
                 self.assertEqual(normal.call_count, 2)
             jitter.assert_called_with(16, 20)
@@ -232,8 +232,8 @@ class PairedPolling(unittest.TestCase):
             self.assertEqual([t for _, k, t in self.trace if k == kind], [300,388,480])
         for spec in (*p.PLAN,p.EXTRA):
             self.assertEqual([t for _, k, t in self.trace if k == spec.name],
-                             [300,316,336,352,372,388,408,424,444,460,480,484])
-        self.assertEqual((self.d.interval, self.t.interval, self.d.controls.level), (5,5,0))
+                             [300,316,336,352,372,388,408,424,444,460,480,483])
+        self.assertEqual((self.d.interval, self.t.interval, self.d.controls.level), (4,4,0))
 
     def test_second_429_during_recovery_extends_shared_cooldown(self):
         self.d.guard_net.get_subnet.side_effect = throttled(0)
@@ -255,12 +255,12 @@ class PairedPolling(unittest.TestCase):
 
     def test_read_retries_share_one_deadline_per_pass(self):
         self.t.compute.list_instances.side_effect = [TimeoutError(), TimeoutError(), page()]
-        with patch.object(p.random, "choice", side_effect=[4, 5]) as delay:
+        with patch.object(p.random, "choice", side_effect=[3, 4]) as delay:
             self.batch(2)
             self.assertEqual(delay.call_count, 2)
         self.assertEqual(self.t.compute.list_instances.call_count, 3)
-        self.assertEqual([t for _, label, t in self.trace if label == p.EXTRA.name], [4])
-        self.assertEqual([t for _, label, t in self.trace if label == p.PLAN[0].name], [4])
+        self.assertEqual([t for _, label, t in self.trace if label == p.EXTRA.name], [3])
+        self.assertEqual([t for _, label, t in self.trace if label == p.PLAN[0].name], [3])
 
     def test_stale_trial_read_after_slow_primary_is_discarded(self):
         def slow(*args, **kw):

@@ -30,7 +30,7 @@ LOCAL_TIME = timezone(timedelta(hours=8))
 ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
-POLL_SECONDS = (4, 5)
+POLL_SECONDS = (3, 4)
 RECOVERY_SECONDS = (16, 20)
 REPORT_EVERY = 5
 OBSERVE_EVERY = 10
