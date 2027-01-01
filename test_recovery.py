@@ -84,7 +84,6 @@ class BatchRecovery(unittest.TestCase):
         self.q = self.d.work.list_work_requests
         self.q.return_value = page(request())
         self.d.inventory.side_effect = lambda: [p.PLAN[0]]
-        self.base.rows = [base.report_row(p.ARM, 1)]
         self.submit = self.d.compute.launch_instance
         self.submit.side_effect = [reply(), reply("vm-two", "work-two")]
         self.d.tombstones = {r.digest("vm-secret"): "vm-secret"}
@@ -92,7 +91,6 @@ class BatchRecovery(unittest.TestCase):
     def restart(self):
         self.d.controls = self.d.journal = None
         self.d.ledger = p.LaunchLedger(self.d.dest, self.base.receipts)
-        self.d.report_not_before = 0
 
     def test_real_path_two_clean_passes_then_new_token_and_no_replay(self):
         self.base.simulate_batch(3)
@@ -147,8 +145,6 @@ class BatchRecovery(unittest.TestCase):
                                 shape_config=N(ocpus=4, memory_in_gbs=24),
                                 time_created=datetime.fromtimestamp(899, tz=timezone.utc))]
         self.d.inventory.side_effect = lambda: list(p.PLAN)
-        self.d.compute.create_compute_capacity_report.side_effect = lambda details: N(data=N(
-            shape_availabilities=[base.report_row(row.instance_shape, 0) for row in details.shape_availabilities]))
         self.submit.side_effect = oci.exceptions.ServiceError(500, "InternalError", {}, "Out of host capacity")
         self.base.simulate_batch(3)
         calls = self.submit.call_args_list

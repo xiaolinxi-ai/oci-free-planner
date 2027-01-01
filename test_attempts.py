@@ -75,7 +75,6 @@ class PlacementTests(unittest.TestCase):
         self.submit = self.d.compute.launch_instance
         self.capacity = self.d.compute.create_compute_capacity_report
         self.d.inventory.side_effect = lambda: [p.PLAN[0]]
-        self.base.rows = [base.report_row(p.ARM,0)]
         self.empty = oci.exceptions.ServiceError(500, "InternalError",
                      {"opc-request-id":"private-request-id"}, "Out of host capacity")
         self.submit.side_effect = self.empty
@@ -91,8 +90,7 @@ class PlacementTests(unittest.TestCase):
         self.base.simulate_batch(1)
         calls = self.submit.call_args_list
         self.assertEqual([c.args[0].fault_domain for c in calls], [None, PLACEMENTS[1], None, PLACEMENTS[2], None])
-        self.assertEqual([c.args[0].shape_availabilities[0].fault_domain for c in self.capacity.call_args_list],
-                         [None, None])
+        self.capacity.assert_not_called()
         self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}), 5)
         self.assertNotIn("private-request-id", self.base.output.getvalue())
         for c in calls:
@@ -137,7 +135,12 @@ class PlacementTests(unittest.TestCase):
         self.submit.assert_called_once()
 
     def test_mismatched_domain_blocks_launch(self):
-        self.base.rows[0].fault_domain=PLACEMENTS[2]
+        prepare = self.d.prepare
+        def changed(spec, image):
+            details, token = prepare(spec, image)
+            details.fault_domain = PLACEMENTS[2]
+            return details, token
+        self.d.prepare = changed
         with self.assertRaises(p.Guard):
             self.base.simulate_batch(1)
         self.submit.assert_not_called()
@@ -156,10 +159,13 @@ class PlacementTests(unittest.TestCase):
             self.base.simulate_batch(1)
         self.submit.assert_called_once()
 
-    def test_no_direct_response_for_unsupported_hardware(self):
-        self.base.rows[0].availability_status = "HARDWARE_NOT_SUPPORTED"
-        self.base.simulate_batch(4)
-        self.submit.assert_not_called()
+    def test_bad_request_stops_without_rotating_or_retrying(self):
+        self.submit.side_effect = oci.exceptions.ServiceError(400, "InvalidParameter", {}, "private")
+        with self.assertRaises(oci.exceptions.ServiceError):
+            self.base.simulate_batch(4)
+        self.submit.assert_called_once()
+        self.assertEqual(self.d.slot(p.PLAN[0]).generation, 0)
+        self.capacity.assert_not_called()
 
     def test_unknown_values_are_not_logged(self):
         error=oci.exceptions.ServiceError(500,"private-code",{"opc-request-id":"private-id"},"private")

@@ -1,5 +1,5 @@
 name: OCI free instance plan
-run-name: ${{ github.event_name == 'schedule' && 'Scheduled capacity check' || (github.actor == 'github-actions[bot]' && 'Automatic capacity check' || format('Instance plan / {0}', inputs.mode)) }}
+run-name: ${{ github.event_name == 'schedule' && 'Scheduled launch run' || (github.actor == 'github-actions[bot]' && 'Automatic launch run' || format('Instance plan / {0}', inputs.mode)) }}
 on:
   schedule:
     - cron: '23 * * * *'
@@ -45,7 +45,7 @@ jobs:
           python -m pip install --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r requirements.txt
       - name: Run offline guard tests
         run: python -m unittest
-      - name: Check placement and launch up to four VMs concurrently every 2 seconds with adaptive backoff
+      - name: Directly launch eligible VMs in parallel every 2 seconds with adaptive backoff
         id: plan
         env:
           MODE: ${{ vars.PROVISIONING_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.mode == 'apply' || inputs.mode == 'apply-once' || inputs.mode == 'apply-sample') && 'apply' || 'check' }}

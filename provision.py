@@ -32,17 +32,12 @@ MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
 POLL_SECONDS = 2
 RECOVERY_SECONDS = (16, 20)
-REPORT_EVERY = 5
-OBSERVE_EVERY = 10
 BATCH_SIZE = 360
 RETRY_DELAYS = (2, 5)
-READ_STAGES = {"网络校验", "实例和磁盘清单", "镜像查询", "库存查询", "订阅查询"}
+READ_STAGES = {"网络校验", "实例和磁盘清单", "镜像查询", "订阅查询"}
 BATCH_SECONDS = 61 * 60  # Leave time to finish the last pass before the 65-minute job limit.
 ARM_OCPUS = 4
 ARM_MEMORY_GB = 24
-OBSERVE_ONLY = ((1, 6), (2, 12), (3, 18))
-NO_HOST = "OUT_OF_HOST_CAPACITY"
-CAPACITY_STATES = ("AVAILABLE", NO_HOST, "HARDWARE_NOT_SUPPORTED")
 
 
 class RunLog:
@@ -61,7 +56,7 @@ class RunLog:
         if summary_enabled and summary and self.lines:
             try:
                 with Path(summary).open("a", encoding="utf-8") as out:
-                    out.write("### 新加坡西区库存与创建结果\n\n")
+                    out.write("### 新加坡西区检查结果\n\n")
                     out.writelines(f"- {line}\n" for line in self.lines)
             except OSError:
                 print("Step summary unavailable. See the job log.")
@@ -276,10 +271,7 @@ class Deployment:
     journal = None
     interval = POLL_SECONDS
     tombstones = None
-    monitor_sizes = False
     round_number = 0
-    single_size_index = None
-    direct_shapes = None
     stats = None
 
     def group(self, shape):
@@ -299,10 +291,8 @@ class Deployment:
         self.mail_options = auth, kw
         self.ready = {}
         self.images = {}
-        self.report_not_before = 0.0
         self.ledger = LaunchLedger(self.dest, Receipts())
         self.control_receipts = self.ledger.receipts
-        self.monitor_sizes = True
         self.scopes = {self.root, self.dest}
         self.init_readers(auth, kw)
         self.guard_net = oci.core.VirtualNetworkClient(auth, **kw)
@@ -316,7 +306,7 @@ class Deployment:
     def init_readers(self, auth, kw):
         # Each compartment has dedicated SDK sessions for its concurrent reads.
         self.compute = oci.core.ComputeClient(auth, **kw)
-        # Capacity and inventory have finished before any call to launch_instance.
+        # All preflight reads have finished before any call to launch_instance.
         # One reusable SDK session per slot, including both Micro requests.
         self.launch_clients = {spec: (self.compute if i == 0 else oci.core.ComputeClient(auth, **kw))
                                for i, spec in enumerate(self.plan)}
@@ -464,91 +454,6 @@ class Deployment:
         else:
             print(status)
 
-    def observe_sizes(self, log):
-        # This read is deliberately separate and AFTER the live path. Its results
-        # never enter the map of launchable slots, even if OCI reorders the rows.
-        sizes = OBSERVE_ONLY
-        if self.single_size_index is not None:
-            sizes = (OBSERVE_ONLY[self.single_size_index],)
-            self.single_size_index = (self.single_size_index + 1) % len(OBSERVE_ONLY)
-        query = [m.CreateCapacityReportShapeAvailabilityDetails(
-            instance_shape=ARM, instance_shape_config=m.CapacityReportInstanceShapeConfig(
-                ocpus=cpu, memory_in_gbs=ram)) for cpu, ram in sizes]
-        request = m.CreateComputeCapacityReportDetails(
-            compartment_id=self.dest, availability_domain=self.ad, shape_availabilities=query)
-        try:
-            rows = self.compute.create_compute_capacity_report(request).data.shape_availabilities
-            found = {}
-            for row in rows or []:
-                cfg = row.instance_shape_config
-                size = (cfg.ocpus, cfg.memory_in_gbs) if cfg else (sizes[0] if len(sizes) == 1 else None)
-                require(row.instance_shape == ARM and size in sizes and size not in found
-                        and row.availability_status in CAPACITY_STATES, "Invalid observation")
-                found[size] = row.availability_status
-            require(set(found) == set(sizes), "Incomplete observation")
-        except (oci.exceptions.ServiceError, http_errors.RequestException, Guard,
-                TimeoutError, ConnectionError) as exc:
-            if isinstance(exc, Guard) or getattr(exc, "status", None) == 400:
-                if len(sizes) > 1:
-                    self.single_size_index = 0
-                    log.add("小规格只读报告无法区分，后续按轮次分别查询。")
-                    return
-            elif not transient_reason(exc):
-                raise
-            log.add("小规格只读查询本轮不可用，保留正式检查结果。")
-            return
-        log.add("仅监测 ARM · " + " · ".join(
-            f"{cpu} 核 {ram} GB {found[cpu, ram]}" for cpu, ram in sizes))
-
-    def capacity(self, remaining, log):
-        # Never fall back to stale permissions after an incomplete/failed read.
-        self.direct_shapes = None
-        wanted = {s.shape for s in remaining}
-        targets = {sh: self.slot(next(x for x in remaining if x.shape == sh)).domain for sh in wanted}
-        query = [m.CreateCapacityReportShapeAvailabilityDetails(
-            instance_shape=sh, fault_domain=targets[sh], instance_shape_config=(
-                m.CapacityReportInstanceShapeConfig(ocpus=self.cpu, memory_in_gbs=self.ram) if sh == ARM else None))
-            for sh in sorted(wanted)]
-        request = m.CreateComputeCapacityReportDetails(
-            compartment_id=self.dest, availability_domain=self.ad, shape_availabilities=query)
-        # A warm pass can finish preflight sooner than the previous one. Never
-        # squeeze two reports together to catch up after a slow response.
-        wait_until(self.report_not_before)
-        started = time.monotonic()
-        data = self.compute.create_compute_capacity_report(request).data
-        received_ns = time.monotonic_ns()
-        # A failed read can be retried. Space successful polls from the latest attempt.
-        self.report_not_before = started + self.interval
-        stamp = datetime.now(LOCAL_TIME).isoformat(timespec="milliseconds")
-        log.add(f"收到 OCI 库存报告 {stamp}")
-        log.add(f"正式库存查询耗时 {(time.monotonic() - started) * 1000:.1f} ms")
-        result = {}
-        self.shortages = set()
-        for row in data.shape_availabilities:
-            shape, status, count = row.instance_shape, row.availability_status, row.available_count
-            require(shape in wanted and shape not in result, "Unexpected capacity shape")
-            require(status in CAPACITY_STATES, "Unsupported capacity response")
-            if shape == ARM and row.instance_shape_config is not None:
-                config = row.instance_shape_config
-                require(config.ocpus in (None, self.cpu) and config.memory_in_gbs in (None, self.ram),
-                        "Unexpected A1 report size")
-            require(getattr(row, "fault_domain", None) in (None, targets[shape]), "Unexpected report placement")
-            if status == NO_HOST:
-                self.shortages.add(shape)
-            require(count is None or (type(count) is int and count >= 0), "Invalid capacity count")
-            # Count the sampled placement once when OCI omits the count.
-            result[shape] = (1 if count is None else count) if status == "AVAILABLE" else 0
-            availability = "有余量" if result[shape] else "不可用"
-            reported = "未提供" if count is None else count
-            size = f" · {self.cpu} 核 {self.ram} GB" if shape == ARM else ""
-            log.add(f"{LABEL[shape]} · {availability} · {status} · OCI 报告数量 {reported}{size} · {targets[shape] or 'AUTO'}")
-        require(set(result) == wanted, "Incomplete capacity report")
-        self.direct_shapes = {sh: bool(count) or sh in self.shortages for sh, count in result.items()}
-        if self.stats:
-            for shape, count in result.items():
-                self.stats.report(self.group(shape), targets[shape], count)
-        return result, received_ns
-
     def image(self, spec):
         prefix = "Canonical-Ubuntu-24.04-Minimal-" + ("aarch64-" if spec.shape == ARM else "")
         # OCI-provided platform images have no owning compartment.
@@ -625,17 +530,19 @@ class Deployment:
         return self.stop_at is not None and time.time() >= self.stop_at
 
     def run(self, create, checked=None, batch=None):
+        if create:
+            require(batch is not None and self.controls and self.controls.live
+                    and self.journal is not None, "Missing live launch coordinator")
+        self.stage = "实例和磁盘清单"
         if checked is None:
-            self.stage = "网络校验"
-            self.validate_network()
-            self.stage = "实例和磁盘清单"
+            # The network clients are separate from every inventory client. Join
+            # both reads even when only the three primary slots remain active.
+            start = time.monotonic()
+            _, checked = parallel_reads(self.validate_network, partial(snapshot, self))
+            print(f"并行预检耗时 {(time.monotonic() - start)*1000:.0f} ms", flush=True)
+        require(checked.compartment == self.dest, "Wrong inventory compartment")
+        if time.monotonic() - checked.checked_at >= self.interval:
             checked = snapshot(self)
-        else:
-            require(checked.compartment == self.dest, "Wrong inventory compartment")
-            if time.monotonic() - checked.checked_at >= self.interval:
-                # A slow primary launch, receipt or email may outlive the trial read.
-                self.stage = "实例和磁盘清单"
-                checked = snapshot(self)
         complete = self.poll(create, checked, batch)
         if create:
             self.lock_ready()
@@ -691,47 +598,24 @@ class Deployment:
                     batch.changed = True
                 return False
             checked = refreshed
-        if batch is not None:
+        if create:
             batch.add(self, checked, prepared)
             return False
 
-        # Standalone calls have no shared coordinator. Only consume positive
-        # counts from a fresh report, without speculative submissions.
-        require(not create or self.controls is None, "Missing live launch coordinator")
+        # Read-only checks still validate images and quota visibility.
         log = RunLog()
-        self.stage = "库存查询"
-        launched = False
+        log.add("只读检查 · 未提交创建请求")
         try:
-            available, received_ns = self.capacity(remaining, log)
-            if not create:
-                log.add("只读检查 · 未提交创建请求")
-                if getattr(self, "limits", None) is not None:
-                    self.stage = "配额复核"
-                    for shape in sorted(available):
-                        spec = next(s for s in remaining if s.shape == shape)
-                        if not self.verify_quota(spec, log):
-                            log.add("::warning::剩余配额不足或无法核实，请检查权限和已用资源。")
-            else:
-                self.stage = "实例创建"
-                targets = {}
+            if getattr(self, "limits", None) is not None:
+                self.stage = "配额复核"
+                verified = set()
                 for spec in remaining:
-                    fd = self.slot(spec).domain
-                    if targets.setdefault(spec.shape, fd) != fd or available[spec.shape] <= 0:
-                        continue
-                    attempt = Attempt(self, spec, prepared[spec], self.compute, received_ns)
-                    if dispatch(self, [attempt], log):
-                        launched = True
-                        available[spec.shape] -= 1
-                    else:
-                        available[spec.shape] = 0
+                    if spec.shape not in verified:
+                        if not self.verify_quota(spec, log):
+                            log.add("配额不足或无法核实，请检查权限和已用资源。")
+                        verified.add(spec.shape)
         finally:
-            log.flush(summary_enabled=self.stats is None)
-        if launched:
-            self.stage = "启动后核验"
-            time.sleep(10)
-            return self.inventory() == []
-        if self.monitor_sizes and ARM in available:
-            self.sample_due = not create or (self.round_number > 0 and self.round_number % OBSERVE_EVERY == 0)
+            log.flush()
         return False
 
 
@@ -761,13 +645,11 @@ class TrialDeployment(Deployment):
         self.guard_rules = owner.guard_rules
         self.ready = {}
         self.images = owner.images
-        self.report_not_before = 0.0
         self.ledger = LaunchLedger(self.dest, owner.control_receipts, self.plan)
         self.done_key = "completed/" + self.ledger.markers[self.target].split("/")[-1]
         self.finished = False
         # The live runner supplies shared throttling and a separate placement cursor.
         self.controls = None
-        self.monitor_sizes = False
 
     def protect_first(self, history):
         # Require the original success AND its unique boot binding. Never infer
@@ -797,11 +679,10 @@ class Attempt:
     spec: Spec
     prepared: tuple
     client: object
-    received_ns: int | None
     response: object = None
     error: Exception | None = None
-    started: int = 0
-    ended: int = 0
+    started: float | None = None
+    ended: float = 0.0
 
     def reserve(self):
         details, token = self.prepared
@@ -810,6 +691,13 @@ class Attempt:
         require(details.display_name == self.spec.name and details.compartment_id == self.plan.dest
                 and details.shape == self.spec.shape and details.fault_domain == slot.domain,
                 "Launch identity drift")
+        shape = details.shape_config
+        disk = details.source_details
+        require((self.spec.shape == ARM and shape is not None
+                 and (shape.ocpus, shape.memory_in_gbs) == (self.plan.cpu, self.plan.ram)
+                 or self.spec.shape == MICRO and shape is None)
+                and disk.boot_volume_size_in_gbs == self.spec.gb
+                and disk.boot_volume_vpus_per_gb == boot.INITIAL, "Launch configuration drift")
         slot.plan(fingerprint(oci.util.to_dict(details), token))
 
     def send(self, gate):
@@ -818,16 +706,16 @@ class Attempt:
         if self.plan.expired():
             return
         details, token = self.prepared
-        self.started = time.monotonic_ns()
+        self.started = time.monotonic()
         try:
             self.response = self.client.launch_instance(details, opc_retry_token=token)
         except Exception as exc:
             self.error = exc
         finally:
-            self.ended = time.monotonic_ns()
+            self.ended = time.monotonic()
 
     def outcome(self):
-        if not self.started:
+        if self.started is None:
             return "expired"
         if self.error is None:
             return "accepted"
@@ -853,17 +741,15 @@ class Attempt:
         kind = {"accepted": "请求已受理，等待启动验证", "limited": "OCI 限流",
                 "shortage": "创建时主机容量不足 (OUT_OF_HOST_CAPACITY)",
                 "quota": "OCI 配额不足", "unknown": "请求未确认"}[key]
-        elapsed = (self.ended - self.started) / 1e6
-        timing = ("无报告直提" if self.received_ns is None else
-                  f"收到报告至调用 SDK {(self.started - self.received_ns) / 1e6:.3f} ms")
+        elapsed = (self.ended - self.started) * 1000
         detail = plan.diagnostic(self.error) if self.error is not None else ""
         domain = self.prepared[0].fault_domain
         log.add(f"{LABEL[spec.shape]} · {spec.name} · {kind} · {domain or 'AUTO'} · "
                 f"第 {self.generation+1} 组 · {'原令牌复核' if self.replay else '首次提交'} · "
-                f"{timing} · SDK 请求耗时 {elapsed:.1f} ms · {detail}")
+                f"直接提交 · SDK 请求耗时 {elapsed:.1f} ms · {detail}")
         if plan.stats:
             plan.stats.submission(plan.group(spec.shape), domain, elapsed, self.replay,
-                                  key == "accepted", spec.name, self.generation)
+                                  key, spec.name, self.generation)
         if key == "accepted":
             plan.ledger.accept(spec, self.response, self.generation, PLACEMENTS.index(domain))
             slot.settled()
@@ -895,19 +781,17 @@ def dispatch(owner, attempts, log):
             and len({a.prepared[1] for a in jobs}) == len(jobs)
             and len({id(a.client) for a in jobs}) == len(jobs), "Overlapping launch slots")
     journal = owner.journal
-    if owner.controls:
-        require(owner.controls.live and not owner.controls.cooling()
-                and journal and journal.opened and not journal.inflight, "Unarmed launch")
-        owner.controls.submitted = True
+    require(owner.controls and owner.controls.live and not owner.controls.cooling()
+            and journal and journal.opened and not journal.inflight, "Unarmed launch")
+    owner.controls.submitted = True
     for job in jobs:
         require(job.plan.journal is journal and job.plan.controls is owner.controls,
                 "Mismatched launch controls")
         if not hasattr(job.plan, "quota_errors"):
             job.plan.quota_errors = {}
         job.reserve()
-    if journal:
-        # A crash or lost acceptance receipt must leave this batch unsealed.
-        journal.inflight = True
+    # A crash or lost acceptance receipt must leave this batch unsealed.
+    journal.inflight = True
     if len(jobs) == 1:
         jobs[0].send(None)
     else:
@@ -916,9 +800,16 @@ def dispatch(owner, attempts, log):
             pending = [pool.submit(job.send, gate) for job in jobs]
         for future in pending:
             future.result()
-        starts = [j.started for j in jobs if j.started]
-        if starts:
-            log.add(f"并发提交 {len(starts)} 台 · 开始时间差 {(max(starts)-min(starts))/1e6:.2f} ms")
+    starts = [j.started for j in jobs if j.started is not None]
+    if starts:
+        first, last = min(starts), max(starts)
+        previous = getattr(owner, "last_launch_start", None)
+        if previous is not None:
+            log.add(f"创建请求组间隔 {first - previous:.3f} 秒")
+        owner.last_launch_start = first
+        # Measure from actual SDK entry, including any thread scheduling delay.
+        owner.launch_not_before = last + owner.interval
+        log.add(f"并发提交 {len(starts)} 台 · 开始时间差 {(last-first)*1000:.2f} ms")
     limited = [j.error for j in jobs if j.outcome() == "limited"]
     accepted, failed_write = [], False
     for job in jobs:
@@ -932,11 +823,10 @@ def dispatch(owner, attempts, log):
     now = time.time()
     throttle = max(limited, key=lambda e: retry_after(e.headers, now), default=None)
     if failed_write:
-        if throttle is not None and owner.controls:
+        if throttle is not None:
             owner.controls.throttle(throttle.headers)
         raise UncertainLaunch("Launch receipt unconfirmed. Review inventory before resuming.")
-    if journal:
-        journal.inflight = False
+    journal.inflight = False
     if throttle is not None:
         raise throttle
     errors = [j.error for j in jobs if j.outcome() == "unknown"]
@@ -961,51 +851,20 @@ class LaunchBatch:
                 plan.controls is self.owner.controls, "Unrelated launch plan")
         self.plans[plan] = (checked, prepared)
 
-    def sample(self, plan):
-        _, prepared = self.plans[plan]
-        shapes = {s.shape for s in prepared}
-        log = RunLog()
-        if (not plan.round_number or (plan.round_number - 1) % REPORT_EVERY == 0
-                or not shapes.issubset(plan.direct_shapes or {})):
-            _, received = plan.capacity(list(prepared), log)
-            return log, received
-        wait_until(plan.report_not_before)
-        plan.report_not_before = time.monotonic() + plan.interval
-        return log, None
-
     def execute(self):
         if self.changed or not self.plans:
             return []
         owner = self.owner
+        jobs = [Attempt(plan, spec, payload, plan.launch_clients[spec])
+                for plan, (_, prepared) in self.plans.items()
+                for spec, payload in prepared.items()
+                if getattr(plan, "quota_errors", {}).get(spec.name, 0) <= 3]
+        if not jobs:
+            return []
         require(owner.journal is not None, "Missing launch journal")
         owner.journal.begin()
-        owner.stage = "库存查询"
-        reports = parallel_reads(*(partial(self.sample, plan) for plan in self.plans))
         log = RunLog()
-        jobs = []
-        for plan, (report, received) in zip(self.plans, reports, strict=True):
-            log.lines.extend(report.lines)
-            _, prepared = self.plans[plan]
-            reported = set()
-            for spec, payload in prepared.items():
-                shape = spec.shape
-                # The capacity query describes only the first slot for a shape.
-                # Other slots are independent probes, even across fault domains.
-                sampled = received is not None and shape not in reported
-                reported.add(shape)
-                if not plan.direct_shapes[shape] or getattr(plan, "quota_errors", {}).get(spec.name, 0) > 3:
-                    continue
-                if not sampled or shape in plan.shortages:
-                    reason = "缺货直试" if sampled else "独立直试"
-                    log.add(f"{reason} · {spec.name} · {payload[0].fault_domain or 'AUTO'}")
-                jobs.append(Attempt(plan, spec, payload, plan.launch_clients[spec],
-                                    received if sampled else None))
-            if plan.monitor_sizes and any(s.shape == ARM for s in prepared):
-                plan.sample_due = plan.round_number > 0 and plan.round_number % OBSERVE_EVERY == 0
         try:
-            if not jobs:
-                return []
-            # Never bunch two groups together after a slow capacity lookup.
             wait_until(getattr(owner, "launch_not_before", 0.0))
             owner.stage = "实例和磁盘清单"
             stale = [p for p, (snap, _) in self.plans.items()
@@ -1024,7 +883,6 @@ class LaunchBatch:
                     log.add("Inventory too old. Deferring launches.")
                     return []
             owner.stage = "实例创建"
-            owner.launch_not_before = time.monotonic() + owner.interval
             return dispatch(owner, jobs, log)
         finally:
             log.flush(summary_enabled=owner.stats is None)
@@ -1061,7 +919,6 @@ def finish_ready(owner, deployment):
 
 
 def reconcile(deployment, mode):
-    deployment.sample_due = False
     try:
         done = reconcile_plans(deployment, mode)
     finally:
@@ -1072,14 +929,6 @@ def reconcile(deployment, mode):
                 stats.observe(deployment.trial)
             if deployment.round_number % 30 == 0:
                 stats.publish()
-    # Diagnostic sizes never delay a live report or feed a launch decision.
-    if deployment.sample_due:
-        deployment.stage = "小规格只读监测"
-        extra = RunLog()
-        try:
-            deployment.observe_sizes(extra)
-        finally:
-            extra.flush(summary_enabled=stats is None)
     return done
 
 
@@ -1168,7 +1017,6 @@ def read_switch(deployment, mode, deadline):
                 deployment.ledger.restore(history)
                 if mode == "apply":
                     deployment.stats = BatchStats()
-                    deployment.direct_shapes = None
                     deployment.stats.observe(deployment)
                     deployment.upgrades = boot.Upgrades(receipts, history)
                     deployment.journal = Journal(receipts, [s.name for s in (*PLAN, EXTRA)], history,
@@ -1179,7 +1027,6 @@ def read_switch(deployment, mode, deadline):
                     deployment.trial.journal = deployment.journal
                     if mode == "apply":
                         deployment.trial.stats = deployment.stats
-                        deployment.trial.direct_shapes = None
                         deployment.stats.observe(deployment.trial)
                         deployment.trial.upgrades = deployment.upgrades
                     deployment.trial.finished = deployment.trial.done_key in history

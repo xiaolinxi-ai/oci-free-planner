@@ -3,7 +3,6 @@ import io
 import subprocess
 import unittest
 from contextlib import redirect_stdout
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import oci
@@ -90,7 +89,6 @@ class LivePathTests(unittest.TestCase):
         self.d = self.base.d
         self.base.now = 0
         self.d.control_receipts = self.base.receipts
-        self.base.rows = [base.report_row(p.ARM, 0), base.report_row(p.MICRO, 0)]
         self.submit = self.d.compute.launch_instance
         self.report = self.d.compute.create_compute_capacity_report
         self.enterContext(patch.object(p.time, "time", side_effect=lambda: 10000 + self.base.now))
@@ -111,30 +109,28 @@ class LivePathTests(unittest.TestCase):
                 self.assertEqual(req.source_details.boot_volume_size_in_gbs,100)
             else:
                 self.assertEqual(req.source_details.boot_volume_size_in_gbs,50)
-        self.assertEqual(self.report.call_count,12)
+        self.report.assert_not_called()
 
-    def test_readonly_samples_without_starting_trial(self):
-        self.d.monitor_sizes = True
+    def test_readonly_no_reports_or_writes(self):
         self.d.mail_options = ({},{})
-        self.report.side_effect = [self.base.unavailable(), self.observations()]
         with patch("notify.Mailer"):
             p.run_batch(self.d,"check")
+        self.report.assert_not_called()
         self.assertFalse(self.base.saved)
         self.submit.assert_not_called()
 
-    def test_unsupported_never_probed(self):
-        for row in self.base.rows:
-            row.availability_status = "HARDWARE_NOT_SUPPORTED"
-        self.base.simulate_batch(1)
-        self.submit.assert_not_called()
+    def test_completed_trials_skip_all_queries_about_trial_capacity(self):
+        self.d.trial = Mock(done_key="completed/trial")
+        self.base.saved.add(self.d.trial.done_key)
+        self.d.trial.ledger.watches = {}
+        self.submit.side_effect = empty_response()
+        self.base.simulate_batch(12)
+        self.d.trial.run.assert_not_called()
+        self.report.assert_not_called()
+        self.assertEqual(self.submit.call_count, 36)
 
     def test_both_amd_accepted_not_repeated_on_stale_inventory(self):
-        self.base.rows[0].availability_status = "HARDWARE_NOT_SUPPORTED"
-        def report(query):
-            requested = {item.instance_shape for item in query.shape_availabilities}
-            return SimpleNamespace(data=p.m.ComputeCapacityReport(shape_availabilities=[
-                row for row in self.base.rows if row.instance_shape in requested]))
-        self.report.side_effect = report
+        self.d.inventory.side_effect = lambda: list(p.PLAN[1:])
         self.base.simulate_batch(3)
         self.assertCountEqual([c.args[0].display_name for c in self.submit.call_args_list],
                               ["sg-amd-01", "sg-amd-02"])
@@ -142,19 +138,16 @@ class LivePathTests(unittest.TestCase):
 
     def test_only_second_micro_missing(self):
         self.d.inventory.side_effect = lambda:[p.PLAN[2]]
-        self.base.rows = [base.report_row(p.MICRO,0)]
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(1)
         self.assertEqual(self.submit.call_args.args[0].display_name,"sg-amd-02")
 
     def test_no_implicit_probe_after_rejected_normal_attempt(self):
-        self.base.rows[0] = base.report_row(p.ARM,1)
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(1)
         self.assertCountEqual([c.args[0].shape for c in self.submit.call_args_list], [p.ARM,p.MICRO,p.MICRO])
 
     def test_alt_message_does_not_block_other_shape(self):
-        self.base.rows = [base.report_row(p.ARM,1),base.report_row(p.MICRO,1)]
         def mixed(req, **kw):
             if req.shape == p.ARM:
                 raise empty_response()
@@ -184,7 +177,7 @@ class LivePathTests(unittest.TestCase):
         err = subprocess.TimeoutExpired("gh",15)
         self.submit.side_effect = empty_response()
         self.base.simulate_batch(3,[True,err,err,err,True])
-        self.assertEqual(self.report.call_count,1)
+        self.report.assert_not_called()
         self.assertEqual(self.submit.call_count,6)
         self.assertEqual(self.base.now,24)
         self.assertIn("跳过本轮",self.base.output.getvalue())
@@ -203,7 +196,6 @@ class LivePathTests(unittest.TestCase):
 
     def test_429_delays_following_passes_across_restart(self):
         self.d.inventory.side_effect = lambda: [p.PLAN[0]]
-        self.base.rows = [base.report_row(p.ARM,0)]
         self.submit.side_effect = oci.exceptions.ServiceError(429,"TooManyRequests",{"Retry-After":"570"},"private")
         self.base.simulate_batch(2)
         self.submit.assert_called_once()
@@ -216,7 +208,7 @@ class LivePathTests(unittest.TestCase):
         with patch.object(p.random, "randint", return_value=18), patch.object(p, "POLL_SECONDS", 5):
             self.base.simulate_batch(44)
         self.assertEqual(starts, [(576 + i * 18, 18) for i in range(10)] + [(756, 5), (761, 5)])
-        self.assertEqual(self.report.call_count, 4)  # Initial report, then passes 33, 36 and 41.
+        self.report.assert_not_called()
         self.assertEqual(self.d.controls.level, 0)
         self.assertEqual(self.submit.call_args_list[0].kwargs, self.submit.call_args_list[1].kwargs)
 
@@ -248,33 +240,23 @@ class LivePathTests(unittest.TestCase):
             p.inventory_group(*[(Mock(side_effect=err), {}) for err in failures])
         self.assertIs(ctx.exception, failures[-1])
 
-    def observations(self):
-        data = []
-        for n in (3,1,2):
-            row = base.report_row(p.ARM,1)
-            row.instance_shape_config = p.m.CapacityReportInstanceShapeConfig(ocpus=n,memory_in_gbs=n*6)
-            data.append(row)
-        return SimpleNamespace(data=p.m.ComputeCapacityReport(shape_availabilities=data))
-
-    def test_small_sizes_cannot_trigger_any_launch(self):
-        self.d.monitor_sizes = True
-        self.d.mail_options=({},{})
-        self.report.side_effect = [self.base.unavailable(), self.observations()]
+    def test_check_mode_keeps_quota_checks_without_capacity_reports(self):
+        self.d.mail_options = ({},{})
+        self.d.limits = Mock()
+        self.d.limits.get_resource_availability.return_value.data.available = 200
         with patch("notify.Mailer"):
-            p.run_batch(self.d,"check")
+            p.run_batch(self.d, "check")
+        self.assertEqual(self.d.limits.get_resource_availability.call_count, 5)
+        self.report.assert_not_called()
         self.submit.assert_not_called()
-        self.assertIn("1 核 6 GB AVAILABLE · 2 核 12 GB AVAILABLE · 3 核 18 GB AVAILABLE", self.base.output.getvalue())
 
-    def test_unlabelled_samples_rotate_without_guessing(self):
-        self.d.monitor_sizes = True
-        log = p.RunLog()
-        self.base.rows = [base.report_row(p.ARM,1)]
-        for _ in range(4):
-            self.d.observe_sizes(log)
-        requests = [c.args[0].shape_availabilities for c in self.report.call_args_list]
-        self.assertEqual([len(q) for q in requests],[3,1,1,1])
-        self.assertEqual([q[0].instance_shape_config.ocpus for q in requests[1:]],[1,2,3])
-        self.submit.assert_not_called()
+    def test_direct_no_quota_reads_for_host_shortage(self):
+        self.d.limits = Mock()
+        self.submit.side_effect = empty_response()
+        self.base.simulate_batch(11)
+        self.d.limits.get_resource_availability.assert_not_called()
+        self.report.assert_not_called()
+        self.assertEqual(self.submit.call_count, 33)
 
     def test_disk_readback_and_tuning_warning(self):
         self.d.block=Mock()

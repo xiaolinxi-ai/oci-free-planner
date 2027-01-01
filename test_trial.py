@@ -44,24 +44,31 @@ class TemporarySlot(unittest.TestCase):
         t.block.list_boot_volumes.return_value=page([])
         self.capacity=t.compute.create_compute_capacity_report
         self.submit=t.compute.launch_instance
-        self.capacity.return_value=N(data=N(shape_availabilities=[
-            N(instance_shape=p.ARM,availability_status='AVAILABLE',available_count=2,
-            instance_shape_config=N(ocpus=2,memory_in_gbs=12))]))
+        t.launch_clients = {t.target: t.compute}
+        t.controls = p.Controls(Mock(), set(), True)
+        t.journal = p.Journal(Mock(), [t.target.name], set())
+        self.capacity.side_effect = AssertionError("Unexpected capacity request")
+
+    def launch(self):
+        batch = p.LaunchBatch(self.t)
+        done = self.t.run(True, batch=batch)
+        batch.execute()
+        return done
 
     def test_exact_slot_and_ledger(self):
         t=self.t
-        self.assertFalse(t.run(True))
+        self.assertFalse(self.launch())
         self.submit.assert_called_once()
         req=self.submit.call_args.args[0]
         self.assertEqual((req.compartment_id,req.shape,req.shape_config.ocpus,req.shape_config.memory_in_gbs),('extra',p.ARM,2,12))
         self.assertEqual((req.source_details.boot_volume_size_in_gbs,req.source_details.boot_volume_vpus_per_gb),(50,10))
         self.assertTrue(req.create_vnic_details.assign_public_ip)
-        self.assertEqual(self.capacity.call_args.args[0].compartment_id,'extra')
+        self.capacity.assert_not_called()
         token=self.submit.call_args.kwargs['opc_retry_token']
         self.assertEqual(token,t.prepare(p.EXTRA,'newimg')[1])
         self.assertEqual((p.Deployment.cpu,p.Deployment.ram,sum(s.gb for s in p.PLAN)),(4,24,200))
         t.ledger.receipts.save.assert_called_once_with(t.ledger.markers[p.EXTRA],'success')
-        self.assertFalse(t.run(True))
+        self.assertFalse(self.launch())
         self.submit.assert_called_once()
         self.assertFalse(set(t.ledger.markers.values()) & set(p.LaunchLedger('main',Mock()).markers.values()))
 
@@ -71,38 +78,45 @@ class TemporarySlot(unittest.TestCase):
 
     def test_exact_deadline(self):
         self.now.return_value=10000
-        self.assertTrue(self.t.run(True))
+        self.assertTrue(self.launch())
         self.capacity.assert_not_called()
         self.submit.assert_not_called()
 
-    def test_late_capacity_response(self):
-        def late(*a):
-            self.now.return_value=10001
-            return self.capacity.return_value
-        self.capacity.side_effect=late
-        self.assertFalse(self.t.run(True))
+    def test_late_preparation(self):
+        prepare = self.t.prepare
+        def late(*args):
+            self.now.return_value = 10001
+            return prepare(*args)
+        self.t.prepare = late
+        self.assertFalse(self.launch())
         self.submit.assert_not_called()
 
     def test_no_extra_shortage_probe(self):
-        row=self.capacity.return_value.data.shape_availabilities[0]
-        row.availability_status=p.NO_HOST
-        self.assertFalse(self.t.run(True))
-        self.submit.assert_not_called()
+        self.submit.side_effect = p.oci.exceptions.ServiceError(500, "InternalError", {}, "Out of host capacity")
+        self.assertFalse(self.launch())
+        self.submit.assert_called_once()
+        self.capacity.assert_not_called()
 
     def test_wrong_size_rejected(self):
-        self.capacity.return_value.data.shape_availabilities[0].instance_shape_config.ocpus=4
-        with self.assertRaises(p.Guard):self.t.run(True)
+        prepare = self.t.prepare
+        def wrong(*args):
+            req, token = prepare(*args)
+            req.shape_config.ocpus = 4
+            return req, token
+        self.t.prepare = wrong
+        with self.assertRaises(p.Guard):
+            self.launch()
         self.submit.assert_not_called()
 
     def test_unexpected_disk(self):
         self.t.block.list_boot_volumes.return_value=page([N(id='x',size_in_gbs=1,lifecycle_state='AVAILABLE')])
-        with self.assertRaises(p.Guard):self.t.run(True)
+        with self.assertRaises(p.Guard):self.launch()
         self.submit.assert_not_called()
 
     def test_failed_group_read_blocks_all_following_checks(self):
         self.t.readers["extra"].volumes.list_volumes.side_effect = TimeoutError()
         with self.assertRaises(TimeoutError):
-            self.t.run(True)
+            self.launch()
         self.t.block.list_boot_volumes.assert_called_once()
         self.capacity.assert_not_called()
         self.submit.assert_not_called()
@@ -116,7 +130,7 @@ class TemporarySlot(unittest.TestCase):
         root.volumes.list_volumes.side_effect = [
             N(data=[], next_page="next"), page([N(lifecycle_state="AVAILABLE")])]
         with self.assertRaisesRegex(p.Guard, "Extra block storage"):
-            t.run(True)
+            self.launch()
         t.compute.list_instances.assert_called_once_with(compartment_id="extra")
         root.compute.list_instances.assert_called_once_with(compartment_id="root")
         t.iam.list_compartments.assert_called_once()

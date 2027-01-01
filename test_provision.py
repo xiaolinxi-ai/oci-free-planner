@@ -1,4 +1,4 @@
-"""Offline regression tests for the path between a capacity report and a launch."""
+"""Offline regression tests for direct launches with guarded inventory and request receipts."""
 import io
 import os
 import tempfile
@@ -11,12 +11,6 @@ from unittest.mock import Mock, patch
 import oci
 
 import provision as p
-
-
-def report_row(shape, count):
-    return p.m.CapacityReportShapeAvailability(
-        instance_shape=shape, available_count=count,
-        availability_status="OUT_OF_HOST_CAPACITY" if count == 0 else "AVAILABLE")
 
 
 class LaunchTests(unittest.TestCase):
@@ -34,7 +28,6 @@ class LaunchTests(unittest.TestCase):
         self.d = p.Deployment.__new__(p.Deployment)
         self.d.images = {}
         self.d.ready, self.d.boot_disks = {}, {}
-        self.d.report_not_before = 0.0
         self.d.dest, self.d.ad, self.d.subnet = "test", "example", "subnet-placeholder"
         self.receipts = Mock()
         self.saved = set()
@@ -46,9 +39,8 @@ class LaunchTests(unittest.TestCase):
         self.d.image = Mock(side_effect=self.image)
         self.d.compute = Mock()
         self.d.launch_clients = {spec: Mock(launch_instance=self.d.compute.launch_instance) for spec in p.PLAN}
-        self.d.compute.create_compute_capacity_report.side_effect = self.capacity
+        self.d.compute.create_compute_capacity_report.side_effect = AssertionError("Unexpected capacity request")
         self.d.compute.launch_instance.side_effect = self.submit
-        self.rows = [report_row(p.ARM, 1), report_row(p.MICRO, 2)]
 
     def inventory(self):
         self.events.append("inventory")
@@ -58,24 +50,25 @@ class LaunchTests(unittest.TestCase):
         self.events.append("image")
         return "image-placeholder-" + spec.shape
 
-    def capacity(self, query):
-        self.events.append("report")
-        data = p.m.ComputeCapacityReport(shape_availabilities=self.rows)
-        return SimpleNamespace(data=data)
+    def live(self):
+        if self.d.journal is None:
+            self.d.controls = p.Controls(self.receipts, self.saved, True)
+            self.d.journal = p.Journal(Mock(), [s.name for s in p.PLAN], set())
+        return p.reconcile(self.d, "apply")
 
     def submit(self, details, opc_retry_token):
         self.events.append(details.shape)
 
     def test_immediate_submission_and_boot_sizes(self):
-        self.d.run(True)
-        self.assertEqual(self.events, [
-            "inventory", "image", "image", "inventory", "report",
-            p.ARM, p.MICRO, p.MICRO, 10, "inventory"])
-        calls = self.d.compute.launch_instance.call_args_list
+        self.live()
+        self.assertEqual(self.events[:4], ["inventory", "image", "image", "inventory"])
+        self.assertCountEqual(self.events[4:7], [p.ARM, p.MICRO, p.MICRO])
+        self.assertEqual(self.events[7:], [10, "inventory"])
+        order = [s.name for s in p.PLAN]
+        calls = sorted(self.d.compute.launch_instance.call_args_list,
+                       key=lambda c: order.index(c.args[0].display_name))
         self.assertEqual(len({c.kwargs["opc_retry_token"] for c in calls}), 3)
-        configs = self.d.compute.create_compute_capacity_report.call_args.args[0].shape_availabilities
-        query = next(row.instance_shape_config for row in configs if row.instance_shape == p.ARM)
-        self.assertEqual((query.ocpus, query.memory_in_gbs), (4, 24))
+        self.d.compute.create_compute_capacity_report.assert_not_called()
         shape = calls[0].args[0].shape_config
         self.assertEqual((shape.ocpus, shape.memory_in_gbs), (4, 24))
         self.assertTrue(all(c.args[0].shape_config is None for c in calls[1:]))
@@ -89,92 +82,107 @@ class LaunchTests(unittest.TestCase):
         text = self.summary.read_text()
         self.assertIn("ARM (" + p.ARM + ")", text)
         self.assertIn("AMD (" + p.MICRO + ")", text)
-        self.assertEqual(text.count("收到报告至调用 SDK"), 3)
+        self.assertEqual(text.count("直接提交"), 3)
         self.assertNotIn("placeholder", text + self.output.getvalue())
 
     def test_timeout_blocks_replay_when_image_changes(self):
         self.d.compute.launch_instance.side_effect = TimeoutError()
+        self.d.inventory.side_effect = lambda: [p.PLAN[0]]
         self.d.images[p.ARM] = "first"
         with self.assertRaises(TimeoutError):
-            self.d.run(True)
+            self.live()
         self.d.images[p.ARM] = "newer"
         with self.assertRaises(p.UncertainLaunch):
-            self.d.run(True)
+            self.live()
         self.d.compute.launch_instance.assert_called_once()
-        self.assertFalse(self.saved)
+        self.assertEqual(self.saved, {self.d.ledger.markers[s] for s in p.PLAN[1:]})
 
     def test_no_relaunch_if_accepted_vm_temporarily_invisible(self):
-        self.d.run(True)
+        self.live()
         self.assertEqual(len(self.saved), 3)
         self.assertTrue(all(s.startswith("launched/") and "test" not in s for s in self.saved))
-        self.assertFalse(self.d.run(True))
+        self.assertFalse(self.live())
         self.d.ledger = p.LaunchLedger(self.d.dest, self.receipts)
-        self.assertFalse(self.d.run(True))
+        self.assertFalse(self.live())
         self.assertEqual(self.d.compute.launch_instance.call_count, 3)
-        self.assertEqual(self.d.compute.create_compute_capacity_report.call_count, 1)
+        self.d.compute.create_compute_capacity_report.assert_not_called()
 
     def test_partial_success_survives_later_error(self):
-        self.d.compute.launch_instance.side_effect = [None, TimeoutError()]
+        def partial(details, **kw):
+            if details.shape == p.MICRO:
+                raise TimeoutError()
+        self.d.compute.launch_instance.side_effect = partial
         with self.assertRaises(TimeoutError):
-            self.d.run(True)
+            self.live()
         self.assertEqual(self.saved, {self.d.ledger.markers[p.PLAN[0]]})
         self.d.ledger = p.LaunchLedger(self.d.dest, self.receipts)
-        self.rows = [report_row(p.MICRO, 0)]
-        self.assertFalse(self.d.run(True))
-        self.assertEqual([row.instance_shape for row in
-                          self.d.compute.create_compute_capacity_report.call_args.args[0].shape_availabilities],
-                         [p.MICRO])
-        self.assertEqual(self.d.compute.launch_instance.call_count, 2)
+        self.d.compute.launch_instance.side_effect = self.submit
+        self.assertFalse(self.live())
+        calls = self.d.compute.launch_instance.call_args_list
+        self.assertEqual(len(calls), 5)
+        self.assertCountEqual([c.args[0].display_name for c in calls[3:]], ["sg-amd-01","sg-amd-02"])
+        for spec in p.PLAN[1:]:
+            tokens = [c.kwargs["opc_retry_token"] for c in calls if c.args[0].display_name == spec.name]
+            self.assertEqual(tokens[0], tokens[1])
 
     def test_receipt_error_prevents_launch(self):
         self.receipts.delivered.side_effect = TimeoutError()
         with self.assertRaises(TimeoutError):
-            self.d.run(True)
+            self.live()
         self.d.compute.launch_instance.assert_not_called()
 
     def test_no_resubmit_after_observing_existing_slot(self):
-        self.rows = [report_row(p.MICRO, 0)]
         self.d.inventory.side_effect = [list(p.PLAN[1:]), list(p.PLAN[1:]), list(p.PLAN)]
-        self.assertFalse(self.d.run(True))
+        self.d.compute.launch_instance.side_effect = oci.exceptions.ServiceError(
+            500, "InternalError", {}, "Out of host capacity")
+        self.assertFalse(self.live())
         self.assertEqual(len(self.saved), 1)
         self.d.ledger = p.LaunchLedger(self.d.dest, self.receipts)
-        self.assertFalse(self.d.run(True))
-        self.d.compute.launch_instance.assert_not_called()
+        self.assertFalse(self.live())
+        calls = self.d.compute.launch_instance.call_args_list
+        self.assertEqual([c.args[0].shape for c in calls], [p.MICRO]*4)
 
     def test_capacity_lost_on_one_shape(self):
-        self.d.compute.launch_instance.side_effect = [
-            oci.exceptions.ServiceError(500, "InternalError", {}, "Out of host capacity sensitive-data"),
-            None, None]
-        self.d.run(True)
+        def mixed(details, **kw):
+            if details.shape == p.ARM:
+                raise oci.exceptions.ServiceError(500, "InternalError", {}, "Out of host capacity sensitive-data")
+        self.d.compute.launch_instance.side_effect = mixed
+        self.live()
         self.assertEqual(self.d.compute.launch_instance.call_count, 3)
         text = self.summary.read_text()
         self.assertIn(p.PLAN[0].name + " · 创建时主机容量不足", text)
         self.assertNotIn("sensitive-data", text)
 
-    def test_amd_loss_does_not_retry_same_shape(self):
-        self.rows[0] = report_row(p.ARM, 0)
+    def test_each_missing_amd_only_once_even_when_both_rejected(self):
+        self.d.inventory.side_effect = lambda: list(p.PLAN[1:])
         self.d.compute.launch_instance.side_effect = oci.exceptions.ServiceError(
             500, "InternalError", {}, "Out of host capacity")
-        self.d.run(True)
-        self.assertEqual(self.d.compute.launch_instance.call_count, 1)
-        self.assertIn("AMD (" + p.MICRO + ") · 有余量", self.summary.read_text())
+        self.live()
+        calls = self.d.compute.launch_instance.call_args_list
+        self.assertCountEqual([c.args[0].display_name for c in calls], ["sg-amd-01", "sg-amd-02"])
+        self.assertEqual(self.summary.read_text().count("创建时主机容量不足"), 2)
 
-    def test_unreported_count_is_not_treated_as_two(self):
-        self.rows = [report_row(p.ARM, 0), report_row(p.MICRO, None)]
-        self.d.run(True)
-        self.assertEqual(self.d.compute.launch_instance.call_count, 1)
-        self.assertIn("报告数量 未提供", self.summary.read_text())
+    def test_unarmed_path_never_submits(self):
+        with self.assertRaisesRegex(p.Guard, "Missing live launch coordinator"):
+            self.d.run(True)
+        self.d.compute.launch_instance.assert_not_called()
 
     def test_stale_plan(self):
         self.d.inventory.side_effect = [list(p.PLAN), list(p.PLAN[1:])]
-        self.assertFalse(self.d.run(True))
+        self.assertFalse(self.live())
         self.d.compute.create_compute_capacity_report.assert_not_called()
         self.d.compute.launch_instance.assert_not_called()
 
-    def test_incomplete_report(self):
-        self.rows.pop()
-        with self.assertRaises(p.Guard):
-            self.d.run(True)
+    def test_drift_in_one_disk_blocks_all_direct_submissions(self):
+        prepare = self.d.prepare
+        def oversized(spec, image):
+            req, token = prepare(spec, image)
+            if spec == p.PLAN[-1]:
+                req.source_details.boot_volume_size_in_gbs = 200
+            return req, token
+        self.d.prepare = oversized
+        with self.assertRaisesRegex(p.Guard, "configuration drift"):
+            self.live()
         self.d.compute.launch_instance.assert_not_called()
 
     def test_read_only(self):
@@ -182,37 +190,28 @@ class LaunchTests(unittest.TestCase):
         self.d.compute.launch_instance.assert_not_called()
         self.assertIn("只读检查", self.summary.read_text())
 
-    def test_throttle_stops_all_launches(self):
+    def test_throttle_stops_followup_submissions(self):
+        self.d.inventory.side_effect = lambda: [p.PLAN[0]]
         self.d.compute.launch_instance.side_effect = oci.exceptions.ServiceError(
             429, "TooManyRequests", {}, "rate limited")
         with self.assertRaises(oci.exceptions.ServiceError):
-            self.d.run(True)
-        self.assertEqual(self.d.compute.launch_instance.call_count, 1)
+            self.live()
+        self.d.compute.launch_instance.assert_called_once()
         self.assertIn("OCI 限流", self.summary.read_text())
 
-    def test_batch_real_capacity_path(self):
-        self.rows = [report_row(p.ARM, 0), report_row(p.MICRO, 0)]
-        clock = [0.0]
-        reports = []
-        def advance(seconds):
-            clock[0] += seconds
-        def report(query):
-            reports.append(clock[0])
-            advance(1)
-            return self.capacity(query)
-        self.d.compute.create_compute_capacity_report.side_effect = report
-        self.d.image.side_effect = lambda spec: (advance(2), self.image(spec))[1]
-        with patch.object(p.time, "monotonic", side_effect=lambda: clock[0]), \
-             patch.object(p.time, "sleep", side_effect=advance), \
-             patch.object(p, "workflow_active", return_value=True):
-            self.assertFalse(p.run_batch(self.d, "apply", 60))
-        self.assertEqual(reports, [4 + i * 12 for i in range(60)])
+    def test_direct_batch_refreshes_inventory_after_first_image_lookup(self):
+        self.d.compute.launch_instance.side_effect = oci.exceptions.ServiceError(
+            500, "InternalError", {}, "Out of host capacity")
+        self.assertFalse(self.simulate_batch(60))
+        self.d.compute.create_compute_capacity_report.assert_not_called()
+        self.assertEqual(self.d.compute.launch_instance.call_count, 180)
         self.assertEqual(self.d.image.call_count, 2)
         self.assertEqual(self.d.validate_network.call_count, 60)
         self.assertEqual(self.d.inventory.call_count, 61)
-        self.d.compute.launch_instance.assert_not_called()
+        self.assertEqual(self.now, 59 * 12)
 
     def simulate_batch(self, passes, active=None):
+        self.d.control_receipts = self.receipts
         self.now = 0.0
         def sleep(seconds):
             self.now += seconds
@@ -222,23 +221,19 @@ class LaunchTests(unittest.TestCase):
              patch.object(p, "workflow_active", return_value=True, side_effect=active):
             return p.run_batch(self.d, "apply", passes)
 
-    def unavailable(self):
-        return SimpleNamespace(data=p.m.ComputeCapacityReport(shape_availabilities=[
-            report_row(p.ARM, 0), report_row(p.MICRO, 0)]))
-
     def test_real_sdk_request_exception_retries_then_recovers(self):
-        api = self.d.compute.create_compute_capacity_report
+        api = self.d.inventory
         api.side_effect = [oci.exceptions.RequestException(p.http_errors.ReadTimeout("private-endpoint")),
-                           oci.exceptions.ConnectTimeout("private-endpoint"), self.unavailable(),
-                           self.unavailable()]
+                           oci.exceptions.ConnectTimeout("private-endpoint"), None,
+                           None]
         self.assertFalse(self.simulate_batch(2))
         self.assertEqual(api.call_count, 4)
-        self.assertEqual(self.d.inventory.call_count, 5)
+        self.assertEqual(self.d.inventory.call_count, 4)
         self.assertEqual(self.d.validate_network.call_count, 4)
-        self.assertEqual(self.d.image.call_count, 2)
-        self.assertEqual(self.now, 19)
+        self.d.image.assert_not_called()
+        self.assertEqual(self.now, 12)
         output = self.output.getvalue()
-        self.assertIn("库存查询 · ReadTimeout", output)
+        self.assertIn("实例和磁盘清单 · ReadTimeout", output)
         self.assertIn("ConnectTimeout", output)
         self.assertIn("2 秒后重试 1/2", output)
         self.assertIn("5 秒后重试 2/2", output)
@@ -247,12 +242,12 @@ class LaunchTests(unittest.TestCase):
         self.d.compute.launch_instance.assert_not_called()
 
     def test_exhausted_read_retries_skip_only_one_pass(self):
-        api = self.d.compute.create_compute_capacity_report
-        api.side_effect = [oci.exceptions.RequestException("private-url") for _ in range(3)] + [self.unavailable()]
+        api = self.d.inventory
+        api.side_effect = [oci.exceptions.RequestException("private-url") for _ in range(3)] + [None]
         self.assertFalse(self.simulate_batch(2))
         self.assertEqual(api.call_count, 4)
         self.assertEqual(self.now, 12)
-        self.assertIn("::warning::库存查询", self.output.getvalue())
+        self.assertIn("::warning::实例和磁盘清单", self.output.getvalue())
         self.assertNotIn("private-url", self.output.getvalue())
         self.d.compute.launch_instance.assert_not_called()
 
@@ -261,34 +256,32 @@ class LaunchTests(unittest.TestCase):
             ValueError("sensitive response header"))), "RequestException")
 
     def test_read_only_retry_cannot_launch(self):
-        api = self.d.compute.create_compute_capacity_report
-        api.side_effect = [oci.exceptions.RequestException("private"),
-                           SimpleNamespace(data=p.m.ComputeCapacityReport(shape_availabilities=self.rows))]
+        api = self.d.inventory
+        api.side_effect = [oci.exceptions.RequestException("private"), list(p.PLAN), list(p.PLAN)]
         self.d.mail_options = ({}, {})
         with patch("notify.Mailer") as mail, patch.object(p, "workflow_active") as active:
             self.assertFalse(p.run_batch(self.d, "check"))
-        self.assertEqual(api.call_count, 2)
+        self.assertEqual(api.call_count, 3)
         mail.return_value.send.assert_not_called()
         self.d.compute.launch_instance.assert_not_called()
         active.assert_not_called()
 
     def test_slow_reads_use_next_scheduled_pass(self):
         calls = []
-        def capacity(_):
+        def read():
             calls.append(self.now)
             if len(calls) <= 1:
                 self.now += 31
                 raise oci.exceptions.RequestException(p.http_errors.ReadTimeout())
-            return self.unavailable()
-        self.d.compute.create_compute_capacity_report.side_effect = capacity
+            return None
+        self.d.inventory.side_effect = read
         self.simulate_batch(2)
         self.assertEqual(calls, [0, 31])
         self.d.compute.launch_instance.assert_not_called()
 
     def test_ambiguous_launch_waits_for_inventory_next_round(self):
-        self.rows = [report_row(p.ARM, 1), report_row(p.MICRO, 0)]
         self.d.compute.launch_instance.side_effect = oci.exceptions.RequestException("private")
-        self.d.inventory.side_effect = [list(p.PLAN), list(p.PLAN), None]
+        self.d.inventory.side_effect = [[p.PLAN[0]], [p.PLAN[0]], None]
         self.assertFalse(self.simulate_batch(2))
         self.assertEqual(self.now, 12)
         self.d.compute.launch_instance.assert_called_once()
@@ -296,7 +289,7 @@ class LaunchTests(unittest.TestCase):
         self.assertNotIn("秒后重试", self.output.getvalue())
 
     def test_ambiguous_launch_reuses_same_token_after_recheck(self):
-        self.rows = [report_row(p.ARM, 1), report_row(p.MICRO, 0)]
+        self.d.inventory.side_effect = lambda: [p.PLAN[0]]
         self.d.compute.launch_instance.side_effect = [oci.exceptions.RequestException("private"), None]
         self.simulate_batch(2)
         calls = self.d.compute.launch_instance.call_args_list
@@ -304,7 +297,7 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(self.now, 22)
         self.assertEqual(calls[0].kwargs["opc_retry_token"], calls[1].kwargs["opc_retry_token"])
         self.assertEqual(self.d.validate_network.call_count, 2)
-        self.assertEqual(self.d.compute.create_compute_capacity_report.call_count, 2)
+        self.d.compute.create_compute_capacity_report.assert_not_called()
 
     def test_inventory_unavailable_never_treated_as_empty(self):
         self.d.inventory.side_effect = oci.exceptions.RequestException("private")
@@ -322,23 +315,30 @@ class LaunchTests(unittest.TestCase):
         self.d.validate_network.assert_called_once()
         self.d.compute.launch_instance.assert_not_called()
 
-    def test_recheck_new_inventory_after_capacity_failure(self):
-        api = self.d.compute.create_compute_capacity_report
-        api.side_effect = [oci.exceptions.ServiceError(503, "Unavailable", {}, "private"),
-                           SimpleNamespace(data=p.m.ComputeCapacityReport(
-                               shape_availabilities=[report_row(p.MICRO, 1)]))]
-        self.d.inventory.side_effect = [list(p.PLAN), list(p.PLAN), list(p.PLAN[1:]), None]
+    def test_recheck_new_inventory_after_refresh_failure(self):
+        self.d.inventory.side_effect = [list(p.PLAN), oci.exceptions.ServiceError(
+            503, "Unavailable", {}, "private"), [p.PLAN[1]], None]
         self.simulate_batch(1)
         self.d.compute.launch_instance.assert_called_once()
         self.assertEqual(self.d.compute.launch_instance.call_args.args[0].shape, p.MICRO)
         self.assertIn("HTTP 503", self.output.getvalue())
         self.assertNotIn("private", self.output.getvalue())
 
+    def test_network_429_blocks_all_writes_despite_good_inventory(self):
+        self.d.validate_network.side_effect = oci.exceptions.ServiceError(
+            429, "TooManyRequests", {"Retry-After": "420"}, "private")
+        self.assertFalse(self.simulate_batch(3))
+        self.assertEqual(self.d.controls.level, 1)
+        self.assertGreaterEqual(self.d.controls.cooling(), 420)
+        self.d.validate_network.assert_called_once()
+        self.d.inventory.assert_called_once()
+        self.d.compute.launch_instance.assert_not_called()
+
     def test_permanent_failures_are_not_retried(self):
         for exc in (p.Guard("drift"), oci.exceptions.RequestException(p.http_errors.SSLError("certificate")),
                     oci.exceptions.RequestException(p.http_errors.InvalidURL("bad URL")),
                     *(oci.exceptions.ServiceError(status, "Failure", {}, "private")
-                      for status in (400, 401, 403, 404, 409, 429, 501))):
+                      for status in (400, 401, 403, 404, 409, 501))):
             with self.subTest(kind=type(exc).__name__, code=getattr(exc, "status", None)):
                 self.d.validate_network.reset_mock()
                 self.d.validate_network.side_effect = exc

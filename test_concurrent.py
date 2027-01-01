@@ -65,8 +65,8 @@ class FourSlots(TestCase):
         self.assertEqual(len({t for calls in self.calls.values() for t, _, _ in calls}), 84)
         self.assertEqual(self.d.journal.slots[p.EXTRA.name].generation, 22)
         self.assertEqual(self.fx.output.getvalue().count("并发提交 4 台"), 21)
-        self.assertEqual(self.d.compute.create_compute_capacity_report.call_count, 7)
-        self.assertEqual(self.t.compute.create_compute_capacity_report.call_count, 5)
+        self.d.compute.create_compute_capacity_report.assert_not_called()
+        self.t.compute.create_compute_capacity_report.assert_not_called()
 
     def test_mixed_success_timeout_two_limits_restart_and_longest_retry_after(self):
         arm, one, two, trial = self.slots

@@ -102,7 +102,7 @@ class TrialPair(unittest.TestCase):
             self.assertTrue(req.create_vnic_details.assign_public_ip)
         self.assertEqual(self.t.slot(p.EXTRA).generation, 22)
         self.assertEqual(self.t.slot(p.SECOND).generation, 11)
-        self.assertEqual(self.t.compute.create_compute_capacity_report.call_count, 3)
+        self.t.compute.create_compute_capacity_report.assert_not_called()
         self.t.block.update_boot_volume.assert_not_called()
         self.t.net.update_vnic.assert_not_called()
         self.assertEqual(self.fx.d.compute.launch_instance.call_count, 33)
@@ -173,7 +173,6 @@ class VerifiedSecond(unittest.TestCase):
         t.launch_clients = {t.target: t.compute}
         d.inventory = Mock(return_value=list(d.plan))
         d.run = Mock(return_value=False)
-        t.compute.create_compute_capacity_report.return_value.data.shape_availabilities.pop()
         request, _ = t.prepare(p.EXTRA, "previous-image")
         fx.create(request)
         vm = fx.vms[0]

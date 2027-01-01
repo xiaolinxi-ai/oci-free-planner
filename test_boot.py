@@ -39,14 +39,11 @@ class InPlace(unittest.TestCase):
         d.compute, d.block, d.iam, d.net = Mock(), Mock(), Mock(), Mock()
         d.launch_clients = {spec: Mock(launch_instance=d.compute.launch_instance) for spec in p.PLAN}
         d.validate_network = Mock()
-        d.report_not_before = 0.0
         d.control_receipts = self.receipts
         d.iam.list_compartments.return_value = page(*(N(id=c, lifecycle_state="ACTIVE") for c in d.children))
         d.readers = {d.dest: p.InventoryReaders(d.compute, d.block, Mock())}
         d.readers[d.dest].volumes.list_volumes.return_value = page()
-        d.compute.create_compute_capacity_report.return_value = N(data=N(shape_availabilities=[
-            p.m.CapacityReportShapeAvailability(instance_shape=p.ARM, available_count=1, availability_status="AVAILABLE"),
-            p.m.CapacityReportShapeAvailability(instance_shape=p.MICRO, available_count=2, availability_status="AVAILABLE")]))
+        d.compute.create_compute_capacity_report.side_effect = AssertionError("Unexpected capacity request")
         self.vms, self.disks, self.links, self.nics = [], {}, [], {}
         d.compute.list_instances.side_effect = lambda **kw: page(*self.vms)
         d.block.list_boot_volumes.side_effect = lambda **kw: page(*self.disks.values())
@@ -247,7 +244,6 @@ class InPlace(unittest.TestCase):
         d.inventory = Mock(return_value=list(d.plan))
         t.validate_network = Mock()
         d.run = Mock(return_value=False)
-        t.compute.create_compute_capacity_report.return_value.data.shape_availabilities.pop()
         self.restart()
         self.assertFalse(self.apply())
         self.assertEqual((self.vms[0].shape_config.ocpus, self.vms[0].shape_config.memory_in_gbs), (2, 12))

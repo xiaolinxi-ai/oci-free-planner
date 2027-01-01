@@ -14,9 +14,9 @@ def ratio(n, total):
 
 @dataclass
 class Counts:
-    reports: int = 0
-    positive: int = 0
     calls: int = 0
+    shortage: int = 0
+    limited: int = 0
     accepted: int = 0
     replay: int = 0
     elapsed: float = 0
@@ -48,18 +48,14 @@ class BatchStats:
         self.seen = set()
 
     @best_effort
-    def report(self, label, domain, available):
-        row = self.groups[label, domain or "AUTO"]
-        row.reports += 1
-        row.positive += int(available > 0)
-
-    @best_effort
-    def submission(self, label, domain, elapsed, replay, accepted, name, generation):
+    def submission(self, label, domain, elapsed, replay, outcome, name, generation):
         row = self.groups[label, domain or "AUTO"]
         row.calls += 1
         row.elapsed += elapsed
         row.replay += int(replay)
-        if accepted:
+        row.shortage += int(outcome == "shortage")
+        row.limited += int(outcome == "limited")
+        if outcome == "accepted":
             row.accepted += 1
             self.cohort[name, generation] = row
 
@@ -96,16 +92,17 @@ class BatchStats:
         if not self.groups:
             return
         lines = ["### 本批按请求故障域统计", "",
-                 "| 规格 | 请求位置 | 有余量/正式报告 | 受理/提交 | 原令牌复核 | 上批待核验 | 启动/受理池 | 创建失败/受理池 | 终止/受理池 | 平均提交耗时 ms |",
-                 "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+                 "| 规格 | 请求位置 | 受理/提交 | 缺货 | 提交限流 | 原令牌复核 | 上批待核验 | 启动/受理池 | 创建失败/受理池 | 终止/受理池 | 平均提交耗时 ms |",
+                 "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
         for (label, domain), row in sorted(self.groups.items()):
             cohort = row.accepted + row.inherited
             mean = f"{row.elapsed / row.calls:.1f}" if row.calls else "—"
-            lines.append(f"| {label} | {domain} | {ratio(row.positive, row.reports)} | "
-                         f"{ratio(row.accepted, row.calls)} | {row.replay} | {row.inherited} | "
+            lines.append(f"| {label} | {domain} | "
+                         f"{ratio(row.accepted, row.calls)} | {row.shortage} | {row.limited} | "
+                         f"{row.replay} | {row.inherited} | "
                          f"{ratio(row.ready, cohort)} | {ratio(row.failed, cohort)} | "
                          f"{ratio(row.terminated, cohort)} | {mean} |")
-        lines += ["", "AUTO 表示由 OCI 选域。直提及只读对照不计入正式报告。受理池含本批受理与上批待核验。"
+        lines += ["", "AUTO 表示由 OCI 选域。受理池含本批受理与上批待核验。"
                   "启动需通过完整验证，创建失败须由工作请求证实，终止按匹配的 TERMINATED 记录统计，后两项可重叠。", ""]
         text = "\n".join(lines)
         print(text, flush=True)
