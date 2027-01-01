@@ -122,24 +122,24 @@ class ResizeTests(unittest.TestCase):
         self.x.co.terminate_instance.assert_not_called()
         self.x.co.instance_action.assert_not_called()
 
-    def test_exact_ten_second_interval_and_no_catchup(self):
+    def test_exact_five_second_interval_and_no_catchup(self):
         starts = []
         def reject(*args, **kw):
             starts.append(self.t)
             self.advance(17 if len(starts)==2 else 1)
             raise busy()
         self.x.co.update_instance.side_effect = reject
-        with patch.object(r, "BATCH_SECONDS", 36):
+        with patch.object(r, "BATCH_SECONDS", 26):
             self.assertFalse(self.x.run(True))
-        self.assertEqual(starts,[1000,1010,1027])
+        self.assertEqual(starts,[1000,1005,1022])
         self.restart()
         self.assertFalse(self.x.gate.locked)
-        self.assertEqual(self.x.gate.until,1037)
+        self.assertEqual(self.x.gate.until,1027)
 
     def test_same_version_denial_reuses_no_machine_or_disk_data(self):
         self.x.co.update_instance.side_effect = busy()
         self.x.step(True)
-        self.advance(10)
+        self.advance(5)
         self.x.step(True)
         self.assertEqual(self.x.wr.list_work_requests.call_count, 1)
         self.assertEqual(self.x.co.get_instance.call_count, 2)
@@ -147,7 +147,7 @@ class ResizeTests(unittest.TestCase):
         self.assertEqual(self.x.co.update_instance.call_count, 2)
         self.x.co.get_instance.return_value.headers["etag"] = "changed"
         self.x.wr.list_work_requests.return_value = page(N(status="ACCEPTED"))
-        self.advance(10)
+        self.advance(5)
         self.x.step(True)
         self.assertEqual(self.x.wr.list_work_requests.call_count, 2)
         self.assertEqual(self.x.co.update_instance.call_count, 2)
@@ -155,24 +155,51 @@ class ResizeTests(unittest.TestCase):
     def test_long_wait_or_transition_invalidates_shortcut(self):
         self.x.co.update_instance.side_effect=busy()
         self.x.step(True)
-        self.advance(21)
+        self.advance(10)
         self.x.step(True)
         self.assertEqual(self.x.wr.list_work_requests.call_count,2)
         self.vm.lifecycle_state="MOVING"
         self.x.step(True)
         self.vm.lifecycle_state="RUNNING"
-        self.advance(10)
+        self.advance(5)
         self.x.step(True)
         self.assertEqual(self.x.wr.list_work_requests.call_count,3)
 
     def test_boot_replacement_after_denial_always_stops(self):
         self.x.co.update_instance.side_effect=busy()
         self.x.step(True)
-        self.advance(10)
+        self.advance(5)
         self.att.boot_volume_id="replacement"
         with self.assertRaises(Guard):
             self.x.step(True)
         self.x.co.update_instance.assert_called_once()
+
+    def test_five_second_cadence_after_backoff_without_catchup(self):
+        starts = []
+        def respond(*args, **kw):
+            starts.append(self.t)
+            if len(starts) in (1, 2, 5):
+                raise busy(429, "Slow down")
+            raise busy()
+        self.x.co.update_instance.side_effect = respond
+        with patch.object(r, "BATCH_SECONDS", 198):
+            self.assertFalse(self.x.run(True))
+        self.assertEqual(starts, [1000, 1060, 1180, 1185, 1190])
+        self.restart()
+        self.assertEqual((self.x.gate.level, self.x.gate.until), (1, 1250))
+
+    def test_normal_attempts_are_five_seconds_apart_with_response_time(self):
+        starts = []
+        def respond(*args, **kw):
+            starts.append(self.t)
+            self.advance(1.25)
+            raise busy()
+        self.x.co.update_instance.side_effect = respond
+        with patch.object(r, "BATCH_SECONDS", 60):
+            self.assertFalse(self.x.run(True))
+        self.assertEqual(starts, list(range(1000,1060,5)))
+        self.assertEqual(self.x.co.get_instance.call_count, 12)
+        self.assertEqual(self.x.bs.get_boot_volume.call_count, 12)
 
     def test_429_respects_retry_after_across_runner_boundaries(self):
         self.x.co.update_instance.side_effect = busy(429,"Slow down",{"Retry-After":"92"})
@@ -214,7 +241,10 @@ class ResizeTests(unittest.TestCase):
         self.x.wr.list_work_requests.return_value = page(N(id="job",status="SUCCEEDED",
                                                            compartment_id="test"))
         self.assertFalse(self.x.step(True))
-        self.advance(10)
+        self.advance(5)
+        self.assertFalse(self.x.step(True))
+        self.x.mailer.send.assert_not_called()
+        self.advance(5)
         self.x.mailer.send.side_effect = [False,True]
         self.assertFalse(self.x.step(True))
         self.restart()

@@ -16,7 +16,8 @@ from provision import ARM, REGION, SECOND, LaunchLedger, key, require, rows, sec
 from recovery import Watch, digest, work_items
 from workflow_switch import WorkflowSwitch
 
-INTERVAL = 10
+INTERVAL = 5
+GOAL_CONFIRM_SECONDS = 10
 SOURCE = (2, 12)
 GOAL = (4, 24)
 NAMESPACE = "SGPlan"
@@ -248,7 +249,7 @@ class Resize:
                     self.first_goal = time.monotonic()
                     print("4/24 detected. Waiting for stable RUNNING confirmation.", flush=True)
                     return False
-                if time.monotonic() - self.first_goal < INTERVAL:
+                if time.monotonic() - self.first_goal < GOAL_CONFIRM_SECONDS:
                     return False
                 self.gate.verify()
             return self.mailer.send({self.target: (SECOND.name, self.ip())}, resized=True)

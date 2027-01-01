@@ -99,7 +99,7 @@ with If-Match. The compartment cap for both temporary slots is now 6 OCPUs,
 36 GB and 100 GB. If all five VMs are present the total can reach 10 A1 OCPUs,
 60 GB of A1 memory and 300 GB of disk. PAYG charges can apply.
 
-Normal resize attempts are at least ten seconds apart. HTTP 429 backs off for
+Normal resize attempts are at least five seconds apart. HTTP 429 backs off for
 60, 120, 240, 480 or 960 seconds, honoring any longer Retry-After value. An
 explicit capacity rejection permits another guarded attempt. Only a fresh
 synchronous denial with the same instance ETag allows skipping a redundant work
@@ -110,8 +110,8 @@ monitor-only mode until confirmed. Review an unresolved receipt against OCI
 work requests before any manual recovery. No automatic stop, termination,
 replacement or downgrade of a VM is implemented.
 
-Two stable checks of 4/24 and RUNNING plus completion of any known work request
-precede the email. A separate delivery receipt suppresses repeat sends after
+Two stable checks of 4/24 and RUNNING at least ten seconds apart, plus
+completion of any known work request, precede the email. A separate delivery receipt suppresses repeat sends after
 acknowledgment. If notification is unresolved, only delivery is retried.
 After success and notification acceptance, or at the end of the attempt window
 with no outstanding write, the workflow disables only itself. The source VM
