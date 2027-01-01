@@ -132,10 +132,13 @@ class Resize:
         self.gate = Gate(store, self.vm, store.delivered())
         self.target = None
         self.not_before = 0.0
+        self.rejected = None
         self.failures = 0
         self.first_goal = None
 
     def inspect(self):
+        # Consume this proof exactly once. A read error or transition invalidates it.
+        previous, self.rejected = self.rejected, None
         if not self.target:
             matches = [v.id for v in rows(self.co.list_instances, compartment_id=self.dest)
                        if v.display_name == SECOND.name]
@@ -162,6 +165,14 @@ class Resize:
                 and disk.availability_domain == self.ad and disk.size_in_gbs == SECOND.gb
                 and disk.vpus_per_gb == 120 and disk.lifecycle_state == "AVAILABLE",
                 "Unexpected boot disk configuration")
+        # A synchronous capacity denial didn't start a work request. The same
+        # original RUNNING resource must still have the same ETag. Use If-Match
+        # at the write boundary. Always reconcile jobs after an uncertain result,
+        # version change, cooldown, runner restart, or observing the goal.
+        if (previous and previous[0] == read.headers["etag"] and size == SOURCE
+                and not self.gate.locked and not self.gate.done and not self.gate.work_id
+                and 0 <= time.monotonic() - previous[1] < 2 * INTERVAL):
+            return size, read.headers["etag"]
         confirmed = self.gate.work_id is None or self.gate.done
         for job in work_items(self.wr.list_work_requests, compartment_id=self.dest, resource_id=vm.id):
             if job.status not in TERMINAL:
@@ -191,6 +202,8 @@ class Resize:
             return
         self.gate.locked = True
         start = time.monotonic()
+        if self.not_before:
+            print(f"Resize request interval {start - self.not_before + INTERVAL:.2f}s.", flush=True)
         self.not_before = start + INTERVAL
         self.gate.last_request = math.ceil(time.time() + INTERVAL)
         try:
@@ -205,6 +218,7 @@ class Resize:
                      == "out of host capacity")):
                 self.gate.locked = False
                 self.gate.level = 0
+                self.rejected = (etag, time.monotonic())
                 print(f"Resize OUT_OF_HOST_CAPACITY after {time.monotonic()-start:.2f}s.",
                       flush=True)
                 return

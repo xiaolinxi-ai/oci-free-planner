@@ -34,7 +34,7 @@ class ResizeTests(unittest.TestCase):
         x.dest, x.ad, x.subnet = "test", "ad", "subnet"
         x.vm, x.disk = r.digest("vm"), r.digest("disk")
         x.until, x.not_before, x.first_goal = 10000, 0, None
-        x.target, x.failures = None, 0
+        x.target, x.failures, x.rejected = None, 0, None
         x.gate = r.Gate(self.store, x.vm, self.history)
         x.co, x.wr, x.bs, x.net = Mock(), Mock(), Mock(), Mock()
         x.mailer, x.switch = Mock(), Mock()
@@ -66,7 +66,7 @@ class ResizeTests(unittest.TestCase):
 
     def restart(self):
         self.x.gate = r.Gate(self.store, self.x.vm, self.history)
-        self.x.first_goal = None
+        self.x.first_goal = self.x.rejected = None
 
     def test_binding_needs_the_completed_second_slot_and_original_disk(self):
         marker = r.LaunchLedger("test", None, (r.SECOND,)).markers[r.SECOND].split("/")[1]
@@ -135,6 +135,44 @@ class ResizeTests(unittest.TestCase):
         self.restart()
         self.assertFalse(self.x.gate.locked)
         self.assertEqual(self.x.gate.until,1037)
+
+    def test_same_version_denial_reuses_no_machine_or_disk_data(self):
+        self.x.co.update_instance.side_effect = busy()
+        self.x.step(True)
+        self.advance(10)
+        self.x.step(True)
+        self.assertEqual(self.x.wr.list_work_requests.call_count, 1)
+        self.assertEqual(self.x.co.get_instance.call_count, 2)
+        self.assertEqual(self.x.bs.get_boot_volume.call_count, 2)
+        self.assertEqual(self.x.co.update_instance.call_count, 2)
+        self.x.co.get_instance.return_value.headers["etag"] = "changed"
+        self.x.wr.list_work_requests.return_value = page(N(status="ACCEPTED"))
+        self.advance(10)
+        self.x.step(True)
+        self.assertEqual(self.x.wr.list_work_requests.call_count, 2)
+        self.assertEqual(self.x.co.update_instance.call_count, 2)
+
+    def test_long_wait_or_transition_invalidates_shortcut(self):
+        self.x.co.update_instance.side_effect=busy()
+        self.x.step(True)
+        self.advance(21)
+        self.x.step(True)
+        self.assertEqual(self.x.wr.list_work_requests.call_count,2)
+        self.vm.lifecycle_state="MOVING"
+        self.x.step(True)
+        self.vm.lifecycle_state="RUNNING"
+        self.advance(10)
+        self.x.step(True)
+        self.assertEqual(self.x.wr.list_work_requests.call_count,3)
+
+    def test_boot_replacement_after_denial_always_stops(self):
+        self.x.co.update_instance.side_effect=busy()
+        self.x.step(True)
+        self.advance(10)
+        self.att.boot_volume_id="replacement"
+        with self.assertRaises(Guard):
+            self.x.step(True)
+        self.x.co.update_instance.assert_called_once()
 
     def test_429_respects_retry_after_across_runner_boundaries(self):
         self.x.co.update_instance.side_effect = busy(429,"Slow down",{"Retry-After":"92"})

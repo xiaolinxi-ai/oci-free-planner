@@ -81,8 +81,8 @@ An opaque commit status on a fixed revision records each accepted message across
 
 The launch workflow still polls the three main slots every three seconds. Its
 completion receipts keep both temporary slots out of the launch queue. A separate
-`resize.yml` workflow serializes 30-minute batches. GitHub schedules a successor
-every ten minutes, and only one pending run can wait. Runner startup, GitHub
+`resize.yml` workflow serializes 30-minute batches. A delayed job queues one successor
+after ten minutes, with a ten-minute cron fallback. Only one pending run can wait. Runner startup, GitHub
 scheduling and slow API calls can add gaps. A resize has no effect on the launch
 workflow's enable switch or concurrency group.
 
@@ -101,7 +101,10 @@ with If-Match. The compartment cap for both temporary slots is now 6 OCPUs,
 
 Normal resize attempts are at least ten seconds apart. HTTP 429 backs off for
 60, 120, 240, 480 or 960 seconds, honoring any longer Retry-After value. An
-explicit capacity rejection permits another guarded attempt. An accepted or
+explicit capacity rejection permits another guarded attempt. Only a fresh
+synchronous denial with the same instance ETag allows skipping a redundant work
+request list. Each pass rechecks the original instance, configuration, tag and
+attached boot volume and submits with If-Match. An accepted or
 uncertain write, including an interrupted open batch, leaves future passes in
 monitor-only mode until confirmed. Review an unresolved receipt against OCI
 work requests before any manual recovery. No automatic stop, termination,

@@ -86,3 +86,42 @@ jobs:
             sleep 3
           done
           exit 1
+
+  retry:
+    name: Pre-queue the next resize batch after 10 minutes (serialized)
+    if: >-
+      github.repository_id == vars.ALLOWED_REPOSITORY_ID &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.visibility == 'public' &&
+      vars.RESIZE_ENABLED == 'true' &&
+      (github.event_name == 'schedule' || inputs.mode == 'apply')
+    environment:
+      name: oci-retry-delay
+      deployment: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Queue one successor only while this deployment is enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="repos/$GITHUB_REPOSITORY/actions"
+          api="$base/workflows/resize.yml"
+          start=$(gh api "$base/runs/$GITHUB_RUN_ID" --jq .created_at)
+          age=$(( $(date -u +%s) - $(date -ud "$start" +%s) ))
+          if (( age < 590 )); then
+            echo "Delay guard failed. Refusing to queue an early retry."
+            exit 1
+          fi
+          if [[ "$(gh api "$api" --jq .state)" != active ]]; then
+            echo "Plan disabled. No retry."
+            exit 0
+          fi
+          # Concurrency serializes checks, including any late cron events.
+          gh api --method POST "$api/dispatches" --input - <<'JSON'
+          {"ref":"main","inputs":{"mode":"apply"}}
+          JSON
+          echo "Queued the next deployment batch."
