@@ -45,7 +45,7 @@ jobs:
           python -m pip install --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r requirements.txt
       - name: Run offline guard tests
         run: python -m unittest
-      - name: Check placement and launch up to four VMs concurrently every 3 seconds with adaptive backoff
+      - name: Check placement and launch up to four VMs concurrently every 2 seconds with adaptive backoff
         id: plan
         env:
           MODE: ${{ vars.PROVISIONING_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.mode == 'apply' || inputs.mode == 'apply-once' || inputs.mode == 'apply-sample') && 'apply' || 'check' }}

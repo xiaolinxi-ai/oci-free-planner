@@ -85,7 +85,7 @@ class TrialPair(unittest.TestCase):
         self.t.compute.update_instance.assert_not_called()
         for spec in p.PLAN:
             self.assertEqual([t for _, name, t in self.fx.trace if name == spec.name],
-                             [0, 3, 6, 9, 12])
+                             [0, 2, 4, 6, 8])
 
     def test_second_only_uses_new_key_and_no_additional_security_group(self):
         self.fx.batch(11)

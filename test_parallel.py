@@ -148,7 +148,7 @@ class PairedPolling(unittest.TestCase):
         for spec in (*p.PLAN,p.EXTRA):
             self.assertEqual([t for _, name, t in self.trace if name == spec.name], [0, 7, 14])
 
-    def test_three_second_interval_respects_github_floor_until_revalidated(self):
+    def test_two_second_interval_respects_github_floor_until_revalidated(self):
         self.d.switch = N(floor=5, unchanged=False)
         def active(plan):
             if self.now >= 5:
@@ -158,10 +158,10 @@ class PairedPolling(unittest.TestCase):
         with patch.object(p, "workflow_active", side_effect=active):
             self.batch(3)
         for spec in (*p.PLAN, p.EXTRA):
-            self.assertEqual([t for _, name, t in self.trace if name == spec.name], [0, 5, 8])
+            self.assertEqual([t for _, name, t in self.trace if name == spec.name], [0, 5, 7])
 
-    def test_three_second_starts_and_every_tenth_sample_after_both_plans(self):
-        self.assertEqual(p.POLL_SECONDS, 3)
+    def test_two_second_starts_and_every_tenth_sample_after_both_plans(self):
+        self.assertEqual(p.POLL_SECONDS, 2)
         self.assertFalse(self.batch(21))
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 21)
         samples = [i for i, (_, kind, _) in enumerate(self.trace) if kind == "sample"]
@@ -173,7 +173,7 @@ class PairedPolling(unittest.TestCase):
             self.assertEqual([n for n, k, _ in self.trace if k == label], [1,6,11,16,21])
         for spec in (*p.PLAN,p.EXTRA):
             starts = [stamp for _, kind, stamp in self.trace if kind == spec.name]
-            self.assertEqual([b-a for a,b in zip(starts,starts[1:])], [3]*20)
+            self.assertEqual([b-a for a,b in zip(starts,starts[1:])], [2]*20)
         self.assertEqual(self.t.compute.launch_instance.call_count, 21)
         self.assertEqual(self.d.compute.launch_instance.call_count, 63)
 
@@ -181,7 +181,7 @@ class PairedPolling(unittest.TestCase):
         self.t.compute.list_instances.side_effect = [TimeoutError(), page(N(lifecycle_state="PROVISIONING",
             display_name=p.EXTRA.name, compartment_id="extra", shape=p.ARM, availability_domain=self.d.ad,
             shape_config=N(ocpus=2, memory_in_gbs=12), metadata={}, id="new"))]
-        self.assertFalse(self.batch())
+        self.assertFalse(self.batch(2))
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 2)
         self.assertEqual(self.d.compute.list_instances.call_count, 2)
         self.assertEqual(self.d.readers["root"].compute.list_instances.call_count, 2)
@@ -228,8 +228,8 @@ class PairedPolling(unittest.TestCase):
             self.assertEqual([t for _, k, t in self.trace if k == kind], [300,388,480])
         for spec in (*p.PLAN,p.EXTRA):
             self.assertEqual([t for _, k, t in self.trace if k == spec.name],
-                             [300,316,336,352,372,388,408,424,444,460,480,483])
-        self.assertEqual((self.d.interval, self.t.interval, self.d.controls.level), (3,3,0))
+                             [300,316,336,352,372,388,408,424,444,460,480,482])
+        self.assertEqual((self.d.interval, self.t.interval, self.d.controls.level), (2,2,0))
 
     def test_second_429_during_recovery_extends_shared_cooldown(self):
         self.d.guard_net.get_subnet.side_effect = throttled(0)
@@ -249,6 +249,15 @@ class PairedPolling(unittest.TestCase):
         for deployment in [self.d, self.t]:
             self.assertEqual(deployment.compute.launch_instance.call_count, 2*len(deployment.plan))
 
+    def test_two_second_pass_defers_read_retry_to_next_round(self):
+        self.t.compute.list_instances.side_effect = [TimeoutError(), TimeoutError(), page()]
+        self.batch(3)
+        self.assertEqual(self.t.compute.list_instances.call_count, 3)
+        self.assertEqual(self.d.guard_net.get_subnet.call_count, 3)
+        for spec in (*p.PLAN, p.EXTRA):
+            self.assertEqual([(n, t) for n, name, t in self.trace if name == spec.name], [(3, 4)])
+
+    @patch.object(p, "POLL_SECONDS", 3)
     def test_read_retries_share_one_deadline_per_pass(self):
         self.t.compute.list_instances.side_effect = [TimeoutError(), TimeoutError(), page()]
         self.batch(2)
@@ -362,7 +371,7 @@ class PairedPolling(unittest.TestCase):
         self.assertEqual(self.d.stats.groups["A1 2/12","FAULT-DOMAIN-1"].replay, 1)
 
     def test_unsampled_round_still_checks_expiry_and_network(self):
-        self.t.stop_at = 10003
+        self.t.stop_at = 10002  # Exactly when the second round would launch.
         self.batch(4)
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 4)
         self.assertEqual(self.t.compute.launch_instance.call_count, 1)

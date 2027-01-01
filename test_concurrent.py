@@ -60,7 +60,7 @@ class FourSlots(TestCase):
         self.fx.batch(21)
         self.assertEqual(set(self.calls), set(self.slots))
         for calls in self.calls.values():
-            self.assertEqual([t for _, _, t in calls], [3*i for i in range(21)])
+            self.assertEqual([t for _, _, t in calls], [2*i for i in range(21)])
         self.assertNotEqual(self.calls[p.PLAN[1]][0][1], self.calls[p.PLAN[2]][0][1])
         self.assertEqual(len({t for calls in self.calls.values() for t, _, _ in calls}), 84)
         self.assertEqual(self.d.journal.slots[p.EXTRA.name].generation, 22)

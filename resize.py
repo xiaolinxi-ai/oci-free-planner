@@ -17,7 +17,7 @@ from provision import ARM, REGION, SECOND, LaunchLedger, key, parallel_reads, re
 from recovery import Watch, digest, work_items
 from workflow_switch import WorkflowSwitch
 
-INTERVAL = 3
+INTERVAL = 2
 GOAL_CONFIRM_SECONDS = 10
 SOURCE = (2, 12)
 GOAL = (4, 24)
