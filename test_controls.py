@@ -49,7 +49,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.restore().cooling(), 600)
         self.now += 600
         slow = self.restore()
-        for _ in range(9):
+        for _ in range(29):
             slow.recovered()
         self.assertEqual(self.restore().level, 2)
         slow.recovered()
@@ -68,6 +68,19 @@ class ControlTests(unittest.TestCase):
             self.assertGreater(self.live.level, 0)
         self.live.throttle({"Retry-After": "7200"})
         self.assertEqual(self.restore().cooling(), 7200)
+
+    def test_relapse_at_normal_speed_and_runner_handoff(self):
+        self.live.throttle({})
+        self.now += 300
+        for _ in range(29):
+            self.live.recovered()
+        self.assertIsNone(self.live.recovery_window())
+        self.assertEqual(self.restore().recovery_window(), (16, 20))
+        self.live.throttle({})
+        self.assertEqual(self.restore().cooling(), 600)
+        self.assertEqual(self.live.recovery_window(), (16, 20))
+        self.live.recovered()
+        self.assertEqual(self.live.clean_passes, 0)
 
     def test_date_or_missing_retry_after(self):
         self.assertEqual(retry_after({"retry-after":"Thu, 01 Jan 1970 00:15:00 GMT"}, 30),870)
@@ -205,9 +218,11 @@ class LivePathTests(unittest.TestCase):
             starts.append((self.base.now, self.d.interval))
             raise empty_response()
         self.submit.side_effect = reject
-        with patch.object(p.random, "randint", return_value=18), patch.object(p, "POLL_SECONDS", 5):
-            self.base.simulate_batch(44)
-        self.assertEqual(starts, [(576 + i * 18, 18) for i in range(10)] + [(756, 5), (761, 5)])
+        with patch.object(p.random, "randint", side_effect=lambda lo, hi: (lo + hi)//2), \
+             patch.object(p, "POLL_SECONDS", (4, 4)):
+            self.base.simulate_batch(63)
+        expected = [18]*3 + [9]*3 + [5]*4 + [4]*21
+        self.assertEqual(starts, [(570 + sum(expected[:i]), gap) for i, gap in enumerate(expected)])
         self.report.assert_not_called()
         self.assertEqual(self.d.controls.level, 0)
         self.assertEqual(self.submit.call_args_list[0].kwargs, self.submit.call_args_list[1].kwargs)

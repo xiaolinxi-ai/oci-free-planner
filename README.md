@@ -1,6 +1,6 @@
 # OCI free instance plan
 
-A small infrastructure deployment for Singapore West. It targets a new pass every 2 seconds and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs and their boot performance are verified, OCI has accepted their notifications and the extra launch and disk verification are complete or its window closed without a launch.
+A small infrastructure deployment for Singapore West. It targets a new pass every 3.5–4 seconds and disables its workflow once all three primary Ubuntu 24.04 Minimal VMs and their boot performance are verified, OCI has accepted their notifications and the extra launch and disk verification are complete or its window closed without a launch.
 
 | Shape | Quantity | Configuration | Boot disk per VM |
 | --- | ---: | --- | ---: |
@@ -53,13 +53,13 @@ For LimitExceeded or QuotaExceeded the operator reads the relevant CPU, memory a
 
 ## Timing and recovery
 
-All eligible slots share a two-second target interval during normal operation. Read retries share the same deadline. A monotonic clock keeps launch groups at least the target interval apart and prevents catch-up bursts. A batch has a 61-minute budget of at most 360 passes. Workload, throttling, startup and queuing can lengthen intervals. A separate delayed job queues one successor after ten minutes. Hourly scheduling remains a fallback. The production concurrency group allows only one running job with one pending successor. The reconcile job runs even while the delayed job shows Waiting.
+All eligible slots share a target interval drawn uniformly from 3.5–4 seconds once per pass during normal operation. Read retries share the same deadline. A monotonic clock keeps launch groups at least the target interval apart and prevents catch-up bursts. A batch has a 61-minute budget of at most 360 passes. Workload, throttling, startup and queuing can lengthen intervals. A separate delayed job queues one successor after ten minutes. Hourly scheduling remains a fallback. The production concurrency group allows only one running job with one pending successor. The reconcile job runs even while the delayed job shows Waiting.
 
 Read-only mode `check` runs once and checks quota visibility. When armed, `apply-once` runs one live pass and `apply-sample` runs up to eight. Neither queues its own successor. Use `apply` for sustained operation or `resume` for a delayed restart. Disabling the workflow stops future passes.
 
 Each live pass verifies the workflow state with GitHub over a reused HTTPS session. After a successful active response, a conditional GET with its ETag allows GitHub to confirm that state with HTTP 304. There is no offline fallback. Unknown responses prevent launches. If the ETag is absent or GitHub repeatedly returns full responses, the runner uses a 5-second minimum until a 304 confirms the workflow state. The OCI cooldown always takes precedence.
 
-A normal two-second pass defers a failed read to the next pass. Longer passes allow read retries after 2 and 5 seconds when the delay fits before the deadline and no launch has been submitted. After a launch attempt, the next pass starts with fresh inventory. On an OCI HTTP 429, already dispatched launches settle before the shared pause. The longest Retry-After in the group wins. Both compartments pause OCI requests for 5, 10, 20, 40 and up to 80 minutes on repeated throttling, or longer if Retry-After requests it. After the pause the planner uses a random interval of 16–20 seconds for ten completed passes before returning to full speed. Another 429 during this period escalates the cooldown. A capacity rejection alone does not trigger throttling. Shared cooldowns persist in the original poll/v1 receipts. If a batch ends during recovery the next runner repeats the ten slower passes.
+Read retries wait 2 and then 5 seconds, only when the delay fits before the shared deadline and no launch has been submitted. After a launch attempt, the next pass starts with fresh inventory. On an OCI HTTP 429, already dispatched launches settle before the shared pause. The longest Retry-After in the group wins. Both compartments pause OCI requests for 5, 10, 20, 40 and up to 80 minutes on repeated throttling, or longer if Retry-After requests it. After the pause the planner draws a random interval of 16–20 seconds for three completed passes, 8–10 seconds for three and 5–6 seconds for four. It then observes 20 completed passes at normal speed before clearing the level. Another 429 during any of these 30 passes escalates the cooldown. A capacity rejection alone does not trigger throttling. Shared cooldowns persist in the original poll/v1 receipts. If a batch ends during recovery the next runner restarts the staged recovery.
 
 ## Preventing duplicate launches
 
@@ -79,7 +79,7 @@ An opaque commit status on a fixed revision records each accepted message across
 
 ## Independent resize of the second temporary A1
 
-The launch workflow still polls the three main slots every two seconds. Its
+The launch workflow targets the three main slots every 3.5–4 seconds. Its
 completion receipts keep both temporary slots out of the launch queue. A separate
 `resize.yml` workflow serializes 30-minute batches. A delayed job queues one successor
 after ten minutes, with a ten-minute cron fallback. Only one pending run can wait. Runner startup, GitHub

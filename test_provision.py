@@ -15,7 +15,7 @@ import provision as p
 
 class LaunchTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(p, "POLL_SECONDS", 12))
+        self.enterContext(patch.object(p, "POLL_SECONDS", (12, 12)))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.summary = Path(self.tmp.name) / "summary"
@@ -352,6 +352,7 @@ class BatchTests(unittest.TestCase):
     def setUp(self):
         self.now = 0
         self.starts = []
+        self.enterContext(patch.object(p.random, "uniform", side_effect=lambda low, high: low))
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(p.time, "monotonic", side_effect=lambda: self.now))
         self.enterContext(patch.object(p.time, "sleep", side_effect=self.advance))
@@ -364,7 +365,7 @@ class BatchTests(unittest.TestCase):
     def test_complete_exits_without_waiting(self):
         self.check.side_effect = [False, False, True]
         self.assertTrue(p.run_batch(None, "apply"))
-        self.assertEqual(self.now, 4)
+        self.assertEqual(self.now, 7)
         self.assertEqual(self.check.call_count, 3)
 
     def test_no_catch_up_bursts(self):
@@ -374,7 +375,7 @@ class BatchTests(unittest.TestCase):
             return len(self.starts) == 4
         self.check.side_effect = check
         self.assertTrue(p.run_batch(None, "apply"))
-        self.assertEqual(self.starts, [0, 2, 86, 88])
+        self.assertEqual(self.starts, [0, 3.5, 87.5, 91])
 
     def test_manual_check_is_single_pass(self):
         p.run_batch(None, "check")
@@ -389,7 +390,7 @@ class BatchTests(unittest.TestCase):
     def test_notification_timeout_never_immediately_replayed(self):
         self.check.side_effect = [oci.exceptions.RequestException("private"), True]
         self.assertTrue(p.run_batch(SimpleNamespace(stage="邮件通知"), "apply", 2))
-        self.assertEqual(self.now, 2)
+        self.assertEqual(self.now, 3.5)
 
     def test_do_not_start_new_round_near_job_timeout(self):
         def slow(*_):

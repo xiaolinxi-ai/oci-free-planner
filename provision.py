@@ -30,8 +30,7 @@ LOCAL_TIME = timezone(timedelta(hours=8))
 ARM = "VM.Standard.A1.Flex"
 MICRO = "VM.Standard.E2.1.Micro"
 LABEL = {ARM: f"ARM ({ARM})", MICRO: f"AMD ({MICRO})"}
-POLL_SECONDS = 2
-RECOVERY_SECONDS = (16, 20)
+POLL_SECONDS = (3.5, 4.0)
 BATCH_SIZE = 360
 RETRY_DELAYS = (2, 5)
 READ_STAGES = {"网络校验", "实例和磁盘清单", "镜像查询", "订阅查询"}
@@ -269,7 +268,7 @@ class Deployment:
     stop_at = None
     controls = None
     journal = None
-    interval = POLL_SECONDS
+    interval = POLL_SECONDS[0]
     tombstones = None
     round_number = 0
     stats = None
@@ -1066,7 +1065,7 @@ def _batch(deployment, mode, passes):
             break
         wait_until(deadline)
         round_start = time.monotonic()
-        interval = POLL_SECONDS
+        interval = round(random.uniform(*POLL_SECONDS), 3)
         stamp = datetime.now(LOCAL_TIME).isoformat(timespec="seconds")
         deadline = round_start + interval
         for attempt in range(len(RETRY_DELAYS) + 1):
@@ -1079,13 +1078,12 @@ def _batch(deployment, mode, passes):
             controls = getattr(deployment, "controls", None)
             if attempt == 0:
                 # read_switch restores any cross-run throttle before the first poll.
-                slow = bool(controls and controls.level)
+                window = controls.recovery_window() if controls else None
                 switch = getattr(deployment, "switch", None)
-                if slow:
-                    interval = random.randint(*RECOVERY_SECONDS)
-                else:
-                    # Both compartments and their read retries share one round deadline.
-                    interval = max(POLL_SECONDS, switch.floor if switch else 0)
+                if window:
+                    interval = random.randint(*window)
+                # Share one interval across both compartments and all read retries.
+                interval = max(interval, switch.floor if switch else 0)
                 deadline = round_start + interval
                 if switch and (number <= 2 or number % 30 == 0 or switch.floor):
                     result = "304" if switch.unchanged else "200"
@@ -1098,10 +1096,12 @@ def _batch(deployment, mode, passes):
                         deployment.trial.interval = interval
                         deployment.trial.round_number = number
                 print(f"第 {number}/{passes} 轮 · {stamp} · 目标间隔 {interval} 秒"
-                      + (" · OCI 降频" if slow else ""), flush=True)
+                      + (" · OCI 降频" if window else ""), flush=True)
             if controls:
                 wait = controls.cooling()
                 if wait:
+                    # Recheck the switch near expiry instead of idling a full extra slow pass.
+                    deadline = min(deadline, time.monotonic() + wait)
                     print(f"OCI 限流等待剩余 {wait} 秒，本轮不访问 OCI。")
                     completed_passes += 1
                     break

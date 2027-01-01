@@ -38,6 +38,7 @@ class PairedPolling(unittest.TestCase):
         receipts.delivered.side_effect = self.history.copy
         receipts.save.side_effect = lambda key, state: self.history.add(key)
         self.now = 0.0
+        self.enterContext(patch.object(p.random, "uniform", side_effect=lambda low, high: low))
         self.enterContext(patch.object(p, "workflow_active", return_value=True))
         self.enterContext(patch.object(p.time, "monotonic", side_effect=lambda: self.now))
         self.enterContext(patch.object(p.time, "time", side_effect=lambda: 10000 + self.now))
@@ -142,7 +143,7 @@ class PairedPolling(unittest.TestCase):
         for spec in (*p.PLAN,p.EXTRA):
             self.assertEqual([t for _, name, t in self.trace if name == spec.name], [0, 7, 14])
 
-    def test_two_second_interval_respects_github_floor_until_revalidated(self):
+    def test_jittered_interval_respects_github_floor_until_revalidated(self):
         self.d.switch = N(floor=5, unchanged=False)
         def active(plan):
             if self.now >= 5:
@@ -152,19 +153,23 @@ class PairedPolling(unittest.TestCase):
         with patch.object(p, "workflow_active", side_effect=active):
             self.batch(3)
         for spec in (*p.PLAN, p.EXTRA):
-            self.assertEqual([t for _, name, t in self.trace if name == spec.name], [0, 5, 7])
+            self.assertEqual([t for _, name, t in self.trace if name == spec.name], [0, 5, 8.5])
 
-    def test_two_second_starts_without_any_formal_or_diagnostic_reports(self):
-        self.assertEqual(p.POLL_SECONDS, 2)
-        self.assertFalse(self.batch(21))
+    def test_shared_jitter_without_any_formal_or_diagnostic_reports(self):
+        self.assertEqual(p.POLL_SECONDS, (3.5, 4.0))
+        intervals = [3.5, 4, 3.75, 3.625] * 5
+        with patch.object(p.random, "uniform", side_effect=intervals + [3.5]) as jitter:
+            self.assertFalse(self.batch(21))
+            self.assertEqual(jitter.call_count, 21)
+            jitter.assert_called_with(3.5, 4.0)
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 21)
         self.assertEqual(len(self.trace), 84)
         self.d.compute.create_compute_capacity_report.assert_not_called()
         self.t.compute.create_compute_capacity_report.assert_not_called()
-        self.assertEqual(self.output.getvalue().count("创建请求组间隔 2.000 秒"), 20)
+        self.assertEqual(self.output.getvalue().count("创建请求组间隔 "), 20)
         for spec in (*p.PLAN,p.EXTRA):
             starts = [stamp for _, kind, stamp in self.trace if kind == spec.name]
-            self.assertEqual([b-a for a,b in zip(starts,starts[1:])], [2]*20)
+            self.assertEqual([b-a for a,b in zip(starts,starts[1:])], intervals)
         self.assertEqual(self.t.compute.launch_instance.call_count, 21)
         self.assertEqual(self.d.compute.launch_instance.call_count, 63)
 
@@ -172,7 +177,10 @@ class PairedPolling(unittest.TestCase):
         self.t.compute.list_instances.side_effect = [TimeoutError(), page(N(lifecycle_state="PROVISIONING",
             display_name=p.EXTRA.name, compartment_id="extra", shape=p.ARM, availability_domain=self.d.ad,
             shape_config=N(ocpus=2, memory_in_gbs=12), metadata={}, id="new"))]
-        self.assertFalse(self.batch(2))
+        with patch.object(p.random, "uniform", return_value=3.75) as jitter:
+            self.assertFalse(self.batch(1))
+            jitter.assert_called_once_with(3.5, 4.0)
+        self.assertEqual(self.now, 2)
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 2)
         self.assertEqual(self.d.compute.list_instances.call_count, 2)
         self.assertEqual(self.d.readers["root"].compute.list_instances.call_count, 2)
@@ -205,20 +213,22 @@ class PairedPolling(unittest.TestCase):
         self.assertEqual(self.d.controls.until, 10540)
         self.assertNotIn("private", self.output.getvalue())
 
-    def test_shared_backoff_and_ten_recovery_passes_at_new_timing(self):
+    def test_shared_backoff_then_staged_recovery_and_normal_observation(self):
         self.t.compute.list_instances.side_effect = throttled(60)
         self.batch()
         self.t.compute.list_instances.side_effect = None
         self.d.controls = None
         self.now = 300
-        with patch.object(p.random, "randint", side_effect=[16, 20] * 5) as jitter:
-            self.batch(12)
-            self.assertEqual(jitter.call_count, 10)
-            jitter.assert_called_with(16, 20)
-        for spec in (*p.PLAN,p.EXTRA):
-            self.assertEqual([t for _, k, t in self.trace if k == spec.name],
-                             [300,316,336,352,372,388,408,424,444,460,480,482])
-        self.assertEqual((self.d.interval, self.t.interval, self.d.controls.level), (2,2,0))
+        with patch.object(p.random, "randint", side_effect=lambda lo, hi: hi) as jitter:
+            self.batch(31)
+            self.assertEqual([c.args for c in jitter.call_args_list],
+                             [(16, 20)]*3 + [(8, 10)]*3 + [(5, 6)]*4)
+        for spec in (*p.PLAN, p.EXTRA):
+            starts = [t for _, k, t in self.trace if k == spec.name]
+            self.assertEqual(starts[0], 300)
+            self.assertEqual([b-a for a, b in zip(starts, starts[1:])],
+                             [20]*3 + [10]*3 + [6]*4 + [3.5]*20)
+        self.assertEqual((self.d.interval, self.t.interval, self.d.controls.level), (3.5, 3.5, 0))
 
     def test_second_429_during_recovery_extends_shared_cooldown(self):
         self.d.guard_net.get_subnet.side_effect = throttled(0)
@@ -238,6 +248,7 @@ class PairedPolling(unittest.TestCase):
         for deployment in [self.d, self.t]:
             self.assertEqual(deployment.compute.launch_instance.call_count, 2*len(deployment.plan))
 
+    @patch.object(p, "POLL_SECONDS", (2, 2))
     def test_two_second_pass_defers_read_retry_to_next_round(self):
         self.t.compute.list_instances.side_effect = [TimeoutError(), TimeoutError(), page()]
         self.batch(3)
@@ -246,7 +257,7 @@ class PairedPolling(unittest.TestCase):
         for spec in (*p.PLAN, p.EXTRA):
             self.assertEqual([(n, t) for n, name, t in self.trace if name == spec.name], [(3, 4)])
 
-    @patch.object(p, "POLL_SECONDS", 3)
+    @patch.object(p, "POLL_SECONDS", (3, 3))
     def test_read_retries_share_one_deadline_per_pass(self):
         self.t.compute.list_instances.side_effect = [TimeoutError(), TimeoutError(), page()]
         self.batch(2)
@@ -329,7 +340,7 @@ class PairedPolling(unittest.TestCase):
                 raise throttled(360)
             self.reject(req, **kwargs)
         self.t.compute.launch_instance.side_effect = second
-        with patch.object(p, "POLL_SECONDS", 5):
+        with patch.object(p, "POLL_SECONDS", (5, 5)):
             self.batch(6)
         self.assertEqual(self.d.controls.level, 1)
         self.assertEqual(self.t.compute.launch_instance.call_count, 2)
@@ -347,14 +358,14 @@ class PairedPolling(unittest.TestCase):
         self.assertEqual(self.d.stats.groups["A1 2/12","FAULT-DOMAIN-1"].replay, 1)
 
     def test_direct_round_still_checks_expiry_and_network(self):
-        self.t.stop_at = 10002  # Exactly when the second round would launch.
+        self.t.stop_at = 10003.5  # Exactly when the second round would launch.
         self.batch(4)
         self.assertEqual(self.d.guard_net.get_subnet.call_count, 4)
         self.assertEqual(self.t.compute.launch_instance.call_count, 1)
         self.assertEqual(self.d.compute.launch_instance.call_count, 12)
 
     def test_transient_preflight_failure_skips_exactly_one_round_for_every_slot(self):
-        self.d.guard_net.get_subnet.side_effect = [DEFAULT]*5 + [TimeoutError(), DEFAULT, DEFAULT]
+        self.d.guard_net.get_subnet.side_effect = [DEFAULT]*5 + [TimeoutError(), TimeoutError(), DEFAULT, DEFAULT]
         self.batch(8)
         for spec in (*p.PLAN, p.EXTRA):
             self.assertEqual([n for n, label, _ in self.trace if label == spec.name], [1,2,3,4,5,7,8])
