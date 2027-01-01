@@ -5,6 +5,7 @@ import re
 import time
 
 import oci
+from diagnostics import report_failure
 from attempts import UncertainLaunch
 
 
@@ -33,10 +34,17 @@ def inspect_launches(client, dest, resource_id=None):
 
 def diagnose(deployment):
     """Read-only check. Test the same scoped lookups used for recovery."""
+    # Prefer the exact durable work digest to scanning every page for a legacy VM.
+    known = {}
+    for spec, watch in getattr(deployment.ledger, "watches", {}).items():
+        for record in watch.failed | ({watch.pending} if watch.pending else set()):
+            known[record.instance] = (spec.name, record)
     for vm in getattr(deployment, "terminal_vms", []):
         if vm.shape not in {s.shape for s in deployment.plan}:
             continue
-        outcome = confirm(deployment.work, deployment.dest, Pending(0, digest(vm.id), "-"), vm.id)
+        key = digest(vm.id)
+        name, record = known.get(key, ("Terminated", Pending(0, key, "-")))
+        outcome = confirm(deployment.work, deployment.dest, record, vm.id, name=name)
         print(f"Terminated instance · creation work request {outcome}")
 
 
@@ -72,7 +80,7 @@ def work_id(response):
     return next((v for k, v in headers.items() if str(k).lower() == "opc-work-request-id"), None)
 
 
-def confirm(client, dest, pending, raw_vm):
+def confirm(client, dest, pending, raw_vm, *, name=None):
     """ListWorkRequests returns summaries. Bind them by resource filter or exact work ID."""
     if raw_vm and digest(raw_vm) != pending.instance:
         return "UNKNOWN"
@@ -97,6 +105,8 @@ def confirm(client, dest, pending, raw_vm):
     wr = matches[0]
     if wr.status == "FAILED" and not wr.time_finished:
         return "UNKNOWN"
+    if wr.status == "FAILED" and name is not None:
+        report_failure(client, wr, name, raw_vm, pending.generation)
     return wr.status
 
 
@@ -175,7 +185,8 @@ class Watch:
         if now - self.clean_at < 10 or (self.last_check is not None and now - self.last_check < 60):
             return False
         self.last_check = now
-        outcome = confirm(deployment.work, deployment.dest, p, (tombstones or {}).get(p.instance))
+        outcome = confirm(deployment.work, deployment.dest, p, (tombstones or {}).get(p.instance),
+                          name=spec.name)
         print(f"{spec.name} · OCI 创建工作请求 {outcome}", flush=True)
         if outcome != "FAILED":
             return False
